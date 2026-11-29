@@ -4,7 +4,7 @@ WORKDIR /app
 
 # ffmpeg нужен для сборки шортсов
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg rclone \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
