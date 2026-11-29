@@ -3570,6 +3570,7 @@ def admin_menu() -> InlineKeyboardMarkup:
     """Админка: Telegram-канал и YouTube — отдельными ветками, чтобы кнопки не смешивались."""
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🧠 ИИ-студия", callback_data="ais:home")],
+        [InlineKeyboardButton(text="🎙 Озвучка", callback_data="pt:nar")],
         [InlineKeyboardButton(text="📢 Telegram-канал: посты ▸", callback_data="pt:menu")],
         [InlineKeyboardButton(text="▶️ YouTube и видео: шортсы, выпуски ▸", callback_data="sh:menu")],
         [InlineKeyboardButton(text="📈 Статистика бота", callback_data="st:home"),
@@ -9069,7 +9070,8 @@ def shorts_menu() -> InlineKeyboardMarkup:
     rows = [[_btn(f"{HOLIDAYS[k][0]}: шортс к празднику", f"sh:hol:{k}")]
             for k in holidays_now(datetime.now(MSK).date())]
     rows += [[_btn("🎬 Шортс: тема дня", "sh:go:"), _btn("🎞 Выпуск «Новости кино»", "pt:wv")],
-             [_btn("✂️ Перемонтировать своё видео", "sh:remix")]]
+             [_btn("✂️ Перемонтировать своё видео", "sh:remix")],
+             [_btn("🎙 Озвучка", "pt:nar")]]
     rows += [[_btn(SHORTS_SECTIONS[k][0] + " ▸", f"sh:sec:{k}")] for k in ("shorts", "long", "own", "facts")]
     rows += [[_btn(SHORTS_SECTIONS["tools"][0] + " ▸", "sh:sec:tools"), _btn("⚙️ Настройки ▸", "sh:settings")],
              [_btn("⬅️ В админку", "admin:home")]]
@@ -11314,6 +11316,7 @@ class PostState(StatesGroup):
     manual = State()
     media = State()
     narrate = State()
+    narrate_pronounce = State()
     edit = State()
     link = State()
     actor = State()
@@ -14888,15 +14891,10 @@ async def post_buttons(callback: CallbackQuery, state: FSMContext) -> None:
         await message.answer(await stop_jobs())
         return
     if action == "nar":
-        await state.set_state(PostState.narrate)
-        await message.answer(
-            "🎙 <b>Диктор</b>: пришли текст для озвучки сообщением или файлом .txt / .docx (до 20 000 знаков).\n\n"
-            "Бот проверит русский язык (имена, падежи, грамматика, речевые ошибки), подготовит версию для голоса "
-            "(числа словами, ударения) и пришлёт оба текста и список правок. Озвучка твоим голосом — отдельной "
-            "кнопкой, после того как посмотришь текст.\n\n<i>Передумал — /cancel</i>")
+        await narrator_start(message, state)
         return
-    if action == "narv":
-        await narrator_voice(message)
+    if kind in {"narv", "naredit", "narfix", "narinton", "narok"}:
+        await narrator_action(message, state, kind, arg)
         return
     if action == "wvre":
         if weekly_busy:
@@ -15227,118 +15225,228 @@ async def stop_command(message: Message) -> None:
     await message.answer(await stop_jobs())
 
 
+narrator_lock = asyncio.Lock()
+
+
+async def narrator_saved(chat_id: int) -> dict:
+    try:
+        saved = json.loads(await shorts_setting(f"narrator_last:{chat_id}") or "{}")
+        return saved if isinstance(saved, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def narrator_keyboard(revision: str, *, ready: bool = True) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        *([[_btn("✅ Утвердить озвучку", f"pt:narok:{revision}")]] if ready else []),
+        [_btn("✏️ Исправить текст", f"pt:naredit:{revision}")],
+        [_btn("🗣 Исправить произношение", f"pt:narfix:{revision}")],
+        [_btn("🎭 Изменить интонацию", f"pt:narinton:{revision}")],
+        [_btn("🔄 Переозвучить", f"pt:narv:{revision}"), _btn("🆕 Новый текст", "pt:nar")],
+    ])
+
+
+async def narrator_start(message: Message, state: FSMContext) -> None:
+    if narrator_lock.locked():
+        await message.answer("🎙 Сейчас готовится озвучка. Дождись результата.")
+        return
+    await state.clear()
+    await state.set_state(PostState.narrate)
+    await message.answer(
+        "🎙 <b>Озвучка</b> — пришли текст сообщением или файлом .txt / .docx (до 20 000 знаков).\n"
+        "Проверю текст, подготовлю произношение и автоматически пришлю MP3. "
+        "Видео и музыку создавать не буду.\n\n<i>Передумал — /cancel</i>")
+
+
+async def narrator_action(message: Message, state: FSMContext, action: str, revision: str) -> None:
+    if narrator_lock.locked():
+        await message.answer("🎙 Сейчас готовится озвучка. Дождись результата.")
+        return
+    saved = await narrator_saved(message.chat.id)
+    if not saved.get("clean") or not saved.get("revision") or (revision and saved.get("revision") != revision):
+        await message.answer("Эта озвучка уже неактуальна. Открой последний результат или нажми «🎙 Озвучка».")
+        return
+    revision = saved["revision"]
+    if action == "narv":
+        await state.clear()
+        await narrator_voice(message, revision)
+    elif action == "narok":
+        if not saved.get("ready"):
+            await message.answer("Сначала получи готовый MP3.")
+            return
+        await state.clear()
+        await message.answer("✅ Озвучка утверждена. MP3 выше — готовый файл.",
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[_btn("🆕 Новый текст", "pt:nar")]]))
+    elif action in {"naredit", "narinton"}:
+        await state.clear()
+        await state.set_state(PostState.narrate)
+        await state.update_data(narrator_revision=revision)
+        await message.answer_document(BufferedInputFile(shorts_narrator.as_text(saved["clean"]).encode("utf-8"),
+                                                         filename="Текст.txt"))
+        await message.answer("✏️ Пришли полный исправленный текст. " +
+                             ("Для интонации можно поправить вопросы, восклицания, паузы и разбивку на предложения. " if action == "narinton" else "") +
+                             "Озвучка обновится автоматически. /cancel — отмена.")
+    elif action == "narfix":
+        await state.clear()
+        await state.set_state(PostState.narrate_pronounce)
+        await state.update_data(narrator_revision=revision)
+        await message.answer("🗣 Напиши, как произносить слово: <code>замок = замОк</code>. "
+                             "Можно несколько пар, каждую с новой строки. "
+                             "Правки сохранятся в общем словаре и применятся к этой озвучке. /cancel — отмена.")
+
+
 @router.message(Command("narrate"))
 async def narrate_command(message: Message, state: FSMContext) -> None:
     if not message.from_user or message.from_user.id not in ADMIN_IDS:
         return
-    await state.set_state(PostState.narrate)
-    await message.answer("🎙 Пришли текст для озвучки сообщением или файлом .txt / .docx (до 20 000 знаков).\n"
-                         "<i>Передумал — /cancel</i>")
+    await narrator_start(message, state)
+
+
+@router.message(PostState.narrate_pronounce, F.text & ~F.text.startswith("/"))
+async def narrate_pronunciation(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    if narrator_lock.locked():
+        await message.answer("🎙 Сейчас готовится озвучка. Дождись результата.")
+        return
+    data = await state.get_data()
+    saved = await narrator_saved(message.chat.id)
+    if not saved.get("clean") or saved.get("revision") != data.get("narrator_revision"):
+        await state.clear()
+        await message.answer("Эта озвучка уже неактуальна. Открой последний результат.")
+        return
+    pairs = shorts_pronounce.parse_pairs(message.text or "")
+    if not pairs or len(pairs) > 30 or any(len(w) > 100 or len(v) > 100 for w, v in pairs):
+        await message.answer("Формат: <code>замок = замОк</code>. Каждая пара с новой строки (до 30 пар).")
+        return
+    table = dict(await load_pronunciations())
+    table.update(pairs)
+    await set_shorts_setting("pronounce", json.dumps(table, ensure_ascii=False))
+    await state.clear()
+    await message.answer("✅ Произношение сохранено. Обновляю озвучку.")
+    await narrator_voice(message, saved["revision"])
 
 
 @router.message(PostState.narrate, F.text & ~F.text.startswith("/") | F.document)
 async def narrate_text(message: Message, state: FSMContext) -> None:
-    """«Диктор»: текст → проверка русского языка → версия для голоса; озвучка — кнопкой."""
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    if narrator_lock.locked():
+        await message.answer("🎙 Сейчас готовится озвучка. Дождись результата.")
+        return
+    data = await state.get_data()
+    expected = data.get("narrator_revision")
+    if expected and (await narrator_saved(message.chat.id)).get("revision") != expected:
+        await state.clear()
+        await message.answer("Эта озвучка уже неактуальна. Открой последний результат.")
+        return
     text = message.text or ""
     if message.document:
         name = (message.document.file_name or "").lower()
         if not name.endswith((".txt", ".docx")) or (message.document.file_size or 0) > 5 * 1024 * 1024:
-            await message.answer("Нужен файл .txt или .docx до 5 МБ — или просто вставь текст сообщением.")
+            await message.answer("Нужен файл .txt или .docx до 5 МБ — или вставь текст сообщением.")
             return
         buf = io.BytesIO()
         await message.bot.download(message.document.file_id, destination=buf)
-        data = buf.getvalue()
         try:
-            text = shorts_narrator.read_docx(data) if name.endswith(".docx") else data.decode("utf-8", "ignore")
-        except Exception as exc:  # noqa: BLE001
+            text = shorts_narrator.read_docx(buf.getvalue()) if name.endswith(".docx") else buf.getvalue().decode("utf-8-sig")
+        except Exception as exc:
             await message.answer(f"Не прочитал файл: <code>{escape(str(exc)[:200])}</code>")
             return
-    await state.clear()
-    if len(text.strip()) < 20:
-        await message.answer("Текст слишком короткий.")
+    text = text.strip()
+    if not 1 <= len(text) <= shorts_narrator.MAX_CHARS:
+        await message.answer("Пришли непустой текст до 20 000 знаков.")
         return
-    wait = await message.answer(f"✍️ Проверяю текст ({len(text)} знаков): имена, падежи, грамматика, ударения… "
-                                "Обычно 1–3 минуты.")
+    await state.clear()
+    wait = await message.answer(f"✍️ Подготавливаю текст ({len(text)} знаков) и озвучку…")
     chat_id = message.chat.id
 
     async def narrate_job() -> None:
-        try:
-            await load_pronunciations()
-            res = await shorts_narrator.prepare(GEMINI_API_KEY, text)
-            await set_shorts_setting("narrator_last", json.dumps({"clean": res["clean"], "speech": res["speech"]},
-                                                                 ensure_ascii=False))
-            bot = message.bot
-            rows, size = [], 0
-            for fix in res["fixes"]:
-                row = f"• {escape(fix)}"
-                if size + len(row) > 3500:
-                    break
-                rows.append(row)
-                size += len(row) + 1
-            await bot.send_message(chat_id, "✍️ <b>Исправлено:</b>\n" + "\n".join(rows) if rows else
-                                   "✍️ Ошибок в тексте не нашёл.")
-            await bot.send_document(chat_id, BufferedInputFile(
-                shorts_narrator.as_text(res["clean"]).encode("utf-8"), filename="text_ispravlen.txt"),
-                caption="📄 Исправленный текст — для субтитров и публикации.")
-            chars = sum(len(x) for x in res["speech"])
-            await bot.send_document(chat_id, BufferedInputFile(
-                shorts_narrator.as_text(res["speech"]).encode("utf-8"), filename="text_dlya_golosa.txt"),
-                caption=f"🗣 Текст для голоса: числа словами, ударения (знак над гласной). {chars} знаков.",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [_btn("🎙 Озвучить моим голосом", "pt:narv")]]))
-            if res["stressed"] and shorts_daily.stress_mode != "off":
-                await bot.send_message(chat_id, "Ударения в именах и редких словах — проверь: "
-                                       + escape(", ".join(res["stressed"])[:3000])
-                                       + "\nНеверное — <code>/say слово = словО</code>, потом пришли текст снова.")
-            await wait.delete()
-        except Exception as exc:  # noqa: BLE001
-            logging.exception("Narrator failed")
-            await wait.edit_text(f"❌ Не получилось: <code>{escape(_safe_err(exc)[:300])}</code>")
-
+        async with narrator_lock:
+            try:
+                async with shorts_lock:
+                    await load_pronunciations()
+                    res = await shorts_narrator.prepare(GEMINI_API_KEY, text)
+                    revision = str(time.time_ns())
+                    saved = {"clean": res["clean"], "speech": res["speech"], "revision": revision}
+                    await set_shorts_setting(f"narrator_last:{chat_id}", json.dumps(saved, ensure_ascii=False))
+                    fixes = []
+                    size = 0
+                    for fix in res["fixes"]:
+                        row = f"• {escape(fix)}"
+                        if size + len(row) > 3500:
+                            break
+                        fixes.append(row)
+                        size += len(row) + 1
+                    await message.bot.send_document(chat_id, BufferedInputFile(
+                        shorts_narrator.as_text(saved["clean"]).encode("utf-8"), filename="Текст.txt"),
+                        caption="📄 Текст для озвучки.",
+                        reply_markup=narrator_keyboard(revision, ready=False))
+                    if fixes:
+                        await message.bot.send_message(chat_id, "✍️ <b>Правки:</b>\n" + "\n".join(fixes))
+                    await _edit_quiet(wait, "🎙 Создаю MP3…")
+                    await narrator_render(message, saved, saved["speech"])
+                with contextlib.suppress(TelegramBadRequest):
+                    await wait.delete()
+            except Exception as exc:
+                logging.exception("Narrator failed")
+                await _edit_quiet(wait, f"❌ Не получилось: <code>{escape(_safe_err(exc)[:300])}</code>")
     _run_job(narrate_job)
 
 
-async def narrator_voice(message: Message) -> None:
+async def narrator_render(message: Message, saved: dict, speech: list[str]) -> None:
+    work = SHORTS_DIR / f"narr_{time.time_ns()}"
     try:
-        saved = json.loads(await shorts_setting("narrator_last") or "{}")
-    except ValueError:
-        saved = {}
-    speech = saved.get("speech") or []
-    if not speech:
-        await message.answer("Сначала пришли текст: ▶️ YouTube и видео → 🛠 Инструменты → «🎙 Диктор».")
+        await load_voice()
+        res = await shorts_narrator.voice(speech, work)
+        mp3 = work / "narration.mp3"
+        await shorts_weekly._run("ffmpeg", "-v", "error", "-y", "-i", str(res["file"]), "-c:a", "libmp3lame",
+                                 "-b:a", "192k", str(mp3))
+        note = f"\n💾 Из уже оплаченных: {res['hits']} из {res['total']} фраз." if res["hits"] else ""
+        await message.bot.send_audio(message.chat.id, FSInputFile(mp3, filename="Озвучка.mp3"),
+            caption="🎙 Озвучка готова. Послушай и выбери действие." + note +
+                    (f"\n{escape(res['note'][:300])}" if res["note"] else ""),
+            reply_markup=narrator_keyboard(saved["revision"]), request_timeout=600)
+        saved["ready"] = True
+        await set_shorts_setting(f"narrator_last:{message.chat.id}", json.dumps(saved, ensure_ascii=False))
+        if res["issues"]:
+            await message.bot.send_message(message.chat.id,
+                "🎧 <b>Проверь эти места на слух</b> — распознавание услышало не то, что в тексте:\n" +
+                escape("\n".join(f"«{x['want']}» → «{x['got']}»" for x in res["issues"][:20])[:3000]) +
+                "\nЕсли произношение неверное, нажми «Исправить произношение».")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+async def narrator_voice(message: Message, revision: str = "") -> None:
+    saved = await narrator_saved(message.chat.id)
+    if not saved.get("clean") or not saved.get("revision") or (revision and saved.get("revision") != revision):
+        await message.answer("Сначала пришли текст через «🎙 Озвучка».")
         return
-    status = await message.answer("🎙 Озвучиваю твоим голосом" + (" (жду, пока соберётся другой ролик)…"
-                                                                   if shorts_lock.locked() else "…"))
-    chat_id = message.chat.id
+    if narrator_lock.locked():
+        await message.answer("🎙 Сейчас готовится озвучка. Дождись результата.")
+        return
+    status = await message.answer("🎙 Обновляю озвучку с учётом словаря произношения…")
 
     async def voice_job() -> None:
-        work = SHORTS_DIR / f"narr_{time.time_ns()}"
-        try:
-            async with shorts_lock:
-                await load_voice()
-                res = await shorts_narrator.voice(speech, work)
-                mp3 = work / "narration.mp3"
-                await shorts_weekly._run("ffmpeg", "-v", "error", "-y", "-i", str(res["file"]), "-c:a", "libmp3lame",
-                                         "-b:a", "192k", str(mp3))
-                bot = message.bot
-                note = f"\n💾 Из уже оплаченных: {res['hits']} из {res['total']} фраз." if res["hits"] else ""
-                await bot.send_audio(chat_id, FSInputFile(mp3, filename="ozvuchka.mp3"),
-                                     caption="🎙 Озвучка готова." + note + (f"\n{escape(res['note'][:300])}"
-                                                                          if res["note"] else ""),
-                                     request_timeout=600)
-                if res["issues"]:
-                    await bot.send_message(chat_id, "🎧 <b>Послушай эти места</b> — распознавание услышало не то, "
-                                           "что в тексте:\n" + escape("\n".join(
-                                               f"«{x['want']}» → «{x['got']}»" for x in res["issues"][:20]))
-                                           + "\n\nЕсли и правда неверно: <code>/say слово = как читать</code>, пришли "
-                                             "текст снова и озвучь — оплатятся только изменённые фразы.")
-            await status.delete()
-        except Exception as exc:  # noqa: BLE001
-            logging.exception("Narrator voice failed")
-            await status.edit_text(f"❌ Озвучка не получилась: <code>{escape(_safe_err(exc)[:300])}</code>")
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
-
+        async with narrator_lock:
+            try:
+                current = await narrator_saved(message.chat.id)
+                if current.get("revision") != saved.get("revision"):
+                    await _edit_quiet(status, "Эта озвучка уже неактуальна.")
+                    return
+                async with shorts_lock:
+                    await load_pronunciations()
+                    speech = await shorts_daily.spoken_lines(current["clean"], careful=True)
+                    current["speech"] = speech
+                    current["ready"] = False
+                    await set_shorts_setting(f"narrator_last:{message.chat.id}", json.dumps(current, ensure_ascii=False))
+                    await narrator_render(message, current, speech)
+                with contextlib.suppress(TelegramBadRequest):
+                    await status.delete()
+            except Exception as exc:
+                logging.exception("Narrator voice failed")
+                await _edit_quiet(status, f"❌ Озвучка не получилась: <code>{escape(_safe_err(exc)[:300])}</code>")
     _run_job(voice_job)
 
 
