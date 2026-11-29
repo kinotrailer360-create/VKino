@@ -15255,6 +15255,29 @@ def narrator_keyboard(revision: str, *, ready: bool = True) -> InlineKeyboardMar
     ])
 
 
+def narrator_text_chunks(lines: list[str], limit: int = 1800) -> list[str]:
+    """Keep the text in Telegram; even emoji-heavy chunks fit its UTF-16 limit."""
+    remaining = shorts_narrator.as_text(lines).strip()
+    chunks = []
+    while remaining:
+        cut = min(limit, len(remaining))
+        if cut < len(remaining):
+            split = max(remaining.rfind("\n", 0, cut), remaining.rfind(" ", 0, cut))
+            if split >= cut // 2:
+                cut = split
+        chunks.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip()
+    return chunks
+
+
+async def narrator_show_text(bot: Bot, chat_id: int, lines: list[str], *, markup=None) -> None:
+    chunks = narrator_text_chunks(lines)
+    for i, part in enumerate(chunks):
+        header = "📝 Текст для озвучки:\n\n" if i == 0 else ""
+        await bot.send_message(chat_id, header + part, parse_mode=None,
+                               reply_markup=markup if i == len(chunks) - 1 else None)
+
+
 async def narrator_start(message: Message, state: FSMContext) -> None:
     if narrator_lock.locked():
         await message.answer("🎙 Сейчас готовится озвучка. Дождись результата.")
@@ -15294,8 +15317,7 @@ async def narrator_action(message: Message, state: FSMContext, action: str, revi
         await state.clear()
         await state.set_state(PostState.narrate)
         await state.update_data(narrator_revision=revision)
-        await message.answer_document(BufferedInputFile(shorts_narrator.as_text(saved["clean"]).encode("utf-8"),
-                                                         filename="Текст.txt"))
+        await narrator_show_text(message.bot, message.chat.id, saved["clean"])
         await message.answer("✏️ Пришли полный исправленный текст. " +
                              ("Для интонации можно поправить вопросы, восклицания, паузы и разбивку на предложения. " if action == "narinton" else "") +
                              "Озвучка обновится автоматически. /cancel — отмена.")
@@ -15394,10 +15416,8 @@ async def narrate_text(message: Message, state: FSMContext) -> None:
                             break
                         fixes.append(row)
                         size += len(row) + 1
-                    await message.bot.send_document(chat_id, BufferedInputFile(
-                        shorts_narrator.as_text(saved["clean"]).encode("utf-8"), filename="Текст.txt"),
-                        caption="📄 Текст для озвучки.",
-                        reply_markup=narrator_keyboard(revision, ready=False))
+                    await narrator_show_text(message.bot, chat_id, saved["clean"],
+                                             markup=narrator_keyboard(revision, ready=False))
                     if fixes:
                         await message.bot.send_message(chat_id, "✍️ <b>Правки:</b>\n" + "\n".join(fixes))
                     if res.get("notices"):
