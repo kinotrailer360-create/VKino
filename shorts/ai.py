@@ -2497,7 +2497,7 @@ async def rewrite_post(key: str, sources: str, note: str = "",
             "trailer": data.get("trailer") is True or str(data.get("trailer")).lower() == "true"}
 
 
-async def spoken_form(texts: list[str], key: str | None = None, premium: bool = False) -> list[str] | None:
+async def spoken_form(texts: list[str], key: str | None = None, premium: bool = False, *, allow_paid: bool = True) -> list[str] | None:
     """Фразы для озвучки: числа — словами в нужном падеже, латиница — русскими буквами по звучанию."""
     key = os.getenv("GEMINI_API_KEY", "").strip() if key is None else key
     if not available(key) or not texts:
@@ -2525,7 +2525,7 @@ async def spoken_form(texts: list[str], key: str | None = None, premium: bool = 
     )
     try:
         # выпуск для YouTube (premium) — сильной моделью: слабая ставит ударения наугад («Оска́р»)
-        data = await _with_reserve(key, [{"text": prompt}], prompt, premium=premium)
+        data = await _with_reserve(key, [{"text": prompt}], prompt, premium=premium, allow_paid=allow_paid)
         out = [_unnumber(str(t).strip()) for t in data["texts"]]
     except Exception as exc:  # noqa: BLE001
         log.warning("shorts: AI spoken_form failed: %s", exc)
@@ -3234,7 +3234,7 @@ EDITOR_RULES = (
     "Фраза без ошибок — без изменений. Длина фразы — примерно та же (до 25 слов).")
 
 
-async def edit_lines(key: str, texts: list[str]) -> tuple[list[str], list[str]] | None:
+async def edit_lines(key: str, texts: list[str], *, allow_paid: bool = True) -> tuple[list[str], list[str]] | None:
     """Редактор-корректор для озвучки: фразы на месте исправлены (имена, склонение, грамматика, речевые
     ошибки) + список правок. Испорченную ИИ фразу оставляем как была. None — ИИ не ответил."""
     if not texts:
@@ -3244,7 +3244,7 @@ async def edit_lines(key: str, texts: list[str]) -> tuple[list[str], list[str]] 
               + " фраз в том же порядке, \"fixes\": [\"что исправлено: было → стало (вид ошибки)\", …]}\n\n"
               "ТЕКСТ:\n" + listing)
     try:
-        data = await _with_reserve(key, [{"text": prompt}], prompt, premium=True)
+        data = await _with_reserve(key, [{"text": prompt}], prompt, premium=True, allow_paid=allow_paid)
         # номер фразы из списка («2. …») ИИ иногда оставляет в ответе — голос читал его вслух
         got = [_unnumber(strip_citations(re.sub(r"\s+", " ", str(t))).strip()) for t in data["lines"]]
     except Exception as exc:  # noqa: BLE001

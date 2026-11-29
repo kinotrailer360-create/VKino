@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import re
 import zipfile
@@ -60,6 +61,8 @@ async def prepare(key: str, text: str) -> dict[str, Any]:
     clean, fixes = list(lines), []
     cache = voice_library.editor_cache()
     changed = False
+    notices: list[str] = []
+    deadline = asyncio.get_running_loop().time() + 25
     for k in range(0, len(lines), 40):  # сохраняем контекст целого блока, не угадываем падеж по отдельному слову
         batch = lines[k:k + 40]
         ident = voice_library.editor_key(ai.EDITOR_VERSION, batch)
@@ -68,18 +71,24 @@ async def prepare(key: str, text: str) -> dict[str, Any]:
             usage.record("editor_cache_hits", len(batch))
             usage.record("editor_cache_chars", sum(map(len, batch)))
         else:
-            res = await ai.edit_lines(key, batch)
+            remaining = deadline - asyncio.get_running_loop().time()
+            try:
+                res = await asyncio.wait_for(ai.edit_lines(key, batch, allow_paid=False), timeout=remaining) if remaining > 0 else None
+            except asyncio.TimeoutError:
+                res = None
             if res:
                 cache[ident] = res
                 changed = True
+            elif "ИИ не успел проверить весь текст — непроверенные фразы сохранены без изменений." not in notices:
+                notices.append("ИИ не успел проверить весь текст — непроверенные фразы сохранены без изменений.")
         if res:
             clean[k:k + 40], part = res
             fixes += part
     if changed:
         voice_library.save_editor(cache)
     daily.stressed.clear()
-    speech = await daily.spoken_lines(clean, careful=True)
-    return {"clean": clean, "speech": speech, "fixes": fixes,
+    speech = await daily.spoken_lines(clean, careful=True, ai_timeout=20, notices=notices)
+    return {"clean": clean, "speech": speech, "fixes": fixes, "notices": notices,
             "stressed": sorted(daily.stressed, key=str.lower)}
 
 

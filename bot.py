@@ -15371,13 +15371,16 @@ async def narrate_text(message: Message, state: FSMContext) -> None:
         await message.answer("Пришли непустой текст до 20 000 знаков.")
         return
     await state.clear()
-    wait = await message.answer(f"✍️ Подготавливаю текст ({len(text)} знаков) и озвучку…")
+    wait = await message.answer(f"✍️ Проверяю текст ({len(text)} знаков). Если ИИ не ответит, использую исходный текст и локальный словарь.")
     chat_id = message.chat.id
 
     async def narrate_job() -> None:
         async with narrator_lock:
             try:
+                if shorts_lock.locked():
+                    await _edit_quiet(wait, "⏳ Сейчас идёт другая сборка. Озвучка в очереди; ещё раз текст отправлять не нужно.")
                 async with shorts_lock:
+                    await _edit_quiet(wait, "✍️ Проверяю текст и произношение (ограниченное время, без платного ИИ).")
                     await load_pronunciations()
                     res = await shorts_narrator.prepare(GEMINI_API_KEY, text)
                     revision = str(time.time_ns())
@@ -15397,7 +15400,9 @@ async def narrate_text(message: Message, state: FSMContext) -> None:
                         reply_markup=narrator_keyboard(revision, ready=False))
                     if fixes:
                         await message.bot.send_message(chat_id, "✍️ <b>Правки:</b>\n" + "\n".join(fixes))
-                    await _edit_quiet(wait, "🎙 Создаю MP3…")
+                    if res.get("notices"):
+                        await message.bot.send_message(chat_id, "⚠️ " + "\n".join(map(escape, res["notices"])))
+                    await _edit_quiet(wait, "🎙 Создаю MP3 через ElevenLabs. Повторно текст не отправляй.")
                     await narrator_render(message, saved, saved["speech"])
                 with contextlib.suppress(TelegramBadRequest):
                     await wait.delete()
@@ -15455,7 +15460,11 @@ async def narrator_voice(message: Message, revision: str = "") -> None:
                     return
                 async with shorts_lock:
                     await load_pronunciations()
-                    speech = await shorts_daily.spoken_lines(current["clean"], careful=True)
+                    notices = []
+                    speech = await shorts_daily.spoken_lines(current["clean"], careful=True, ai_timeout=20, notices=notices)
+                    if notices:
+                        await message.answer("⚠️ " + "\n".join(map(escape, notices)))
+                    await _edit_quiet(status, "🎙 Создаю MP3 через ElevenLabs…")
                     current["speech"] = speech
                     current["ready"] = False
                     current["revision"] = str(time.time_ns())

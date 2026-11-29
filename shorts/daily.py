@@ -1220,7 +1220,8 @@ def _keep_spoken_emphasis(source: str, spoken: str) -> str:
     return stem + ending[1] + spoken[len(stem):]
 
 
-async def spoken_lines(lines: list[str], careful: bool = False) -> list[str]:
+async def spoken_lines(lines: list[str], careful: bool = False, *, ai_timeout: float | None = None,
+                       notices: list[str] | None = None) -> list[str]:
     """Текст для голоса: словарь произношения, затем ИИ пишет числа словами в нужном падеже и латиницу
     русскими буквами; что ИИ не исправил (или он недоступен) — простая замена без ИИ."""
     # даты и порядковые («4 сезон» → «четвёртый сезон», «2-й» → «второй») — сразу, до ИИ: ИИ их иногда
@@ -1240,10 +1241,18 @@ async def spoken_lines(lines: list[str], careful: bool = False) -> list[str]:
             texts[i] = cache[key]
     if todo:
         try:  # не задерживаем сборку, если ИИ тормозит
-            fixed = await asyncio.wait_for(ai.spoken_form([texts[i] for i in todo], premium=careful),
-                                           timeout=120 if careful else 60)
+            if ai_timeout is None:
+                fixed = await asyncio.wait_for(ai.spoken_form([texts[i] for i in todo], premium=careful),
+                                               timeout=120 if careful else 60)
+            elif ai_timeout > 0:
+                fixed = await asyncio.wait_for(ai.spoken_form([texts[i] for i in todo], premium=careful, allow_paid=False),
+                                               timeout=ai_timeout)
+            else:
+                fixed = None
         except asyncio.TimeoutError:
             fixed = None
+        if not fixed and notices is not None:
+            notices.append("ИИ не подготовил произношение вовремя — применён локальный словарь.")
         for i, text in zip(todo, fixed or []):
             texts[i] = pronounce.apply(text)  # ИИ мог потерять знак ударения из словаря — ставим снова
             cache[keys[i]] = texts[i]
@@ -1254,7 +1263,15 @@ async def spoken_lines(lines: list[str], careful: bool = False) -> list[str]:
     for text in out:
         for word in re.findall(rf"[\w{pronounce.STRESS}-]*{pronounce.STRESS}[\w{pronounce.STRESS}-]*", text):
             stressed[word] = stressed.get(word, 0) + 1
-    accented = await _accent(out)
+    if ai_timeout is None:
+        accented = await _accent(out)
+    else:
+        try:
+            accented = await asyncio.wait_for(_accent(out), timeout=5)
+        except asyncio.TimeoutError:
+            accented = out
+            if notices is not None:
+                notices.append("Сервис дополнительных ударений не ответил — использован локальный результат.")
     return [_keep_spoken_emphasis(source, spoken) for source, spoken in zip(lines, accented)]
 
 
