@@ -63,6 +63,7 @@ from shorts import jobs as shorts_render_jobs
 from shorts import publications as shorts_publications
 from shorts import fsm_pg as shorts_fsm
 from shorts import narrator as shorts_narrator
+from shorts import voice_library as shorts_voice_library
 from shorts import yttrailers as shorts_yttrailers
 from shorts import tgsearch as shorts_tgsearch
 from shorts import postcard as shorts_postcard
@@ -8769,6 +8770,14 @@ async def expenses_rows() -> list[str]:
         rows.append(f"{label}: ИИ Lumean — {num(s.get('llm_calls'))} запр. ({num(s.get('llm_tokens'))} ток.), "
                     f"озвучка — {num(s.get('tts_chars'))} симв. ({num(s.get('tts_orders'))} заказ.), "
                     f"музыка — {num(s.get('music_tracks'))} тр.")
+    cache = shorts_usage.summary(30)
+    library = shorts_voice_library.stats()
+    rows.append(f"💾 База за 30 дней: {int(cache.get('voice_cache_hits', 0))} готовых фраз, "
+                f"{int(cache.get('voice_cache_chars', 0))} символов повторно не отправлено на TTS; "
+                f"подготовка текста: {int(cache.get('spoken_cache_hits', 0))} фраз, "
+                f"корректор: {int(cache.get('editor_cache_hits', 0))} фраз.")
+    rows.append(f"Утверждено: {library['approved']} записей, {library['pinned']} фрагментов. "
+                f"Архив: {library['bytes'] / 1048576:.1f} МБ. Экономия по символам приблизительная, не сумма списаний.")
     week = shorts_usage.summary(7)["tasks"]
     if week:
         rows.append("ИИ за 7 дней на что: " + ", ".join(
@@ -15274,8 +15283,12 @@ async def narrator_action(message: Message, state: FSMContext, action: str, revi
         if not saved.get("ready"):
             await message.answer("Сначала получи готовый MP3.")
             return
+        ok, note = shorts_voice_library.approve(message.chat.id, revision)
+        if not ok:
+            await message.answer("⚠️ " + note, reply_markup=narrator_keyboard(revision))
+            return
         await state.clear()
-        await message.answer("✅ Озвучка утверждена. MP3 выше — готовый файл.",
+        await message.answer("✅ Озвучка утверждена. " + note,
                              reply_markup=InlineKeyboardMarkup(inline_keyboard=[[_btn("🆕 Новый текст", "pt:nar")]]))
     elif action in {"naredit", "narinton"}:
         await state.clear()
@@ -15402,7 +15415,12 @@ async def narrator_render(message: Message, saved: dict, speech: list[str]) -> N
         mp3 = work / "narration.mp3"
         await shorts_weekly._run("ffmpeg", "-v", "error", "-y", "-i", str(res["file"]), "-c:a", "libmp3lame",
                                  "-b:a", "192k", str(mp3))
+        # Сохраняем именно прослушиваемую версию, с ключами фактического голоса и настроек.
+        keys = [shorts_daily._voice_key(shorts_daily._for_lumean(t), shorts_lumean.PAUSE) for t in speech]
+        archived = shorts_voice_library.stage(message.chat.id, saved["revision"], mp3, work, keys, saved["clean"], speech)
         note = f"\n💾 Из уже оплаченных: {res['hits']} из {res['total']} фраз." if res["hits"] else ""
+        if not archived:
+            note += "\n⚠️ Локальная копия не сохранена: MP3 можно скачать в Telegram."
         await message.bot.send_audio(message.chat.id, FSInputFile(mp3, filename="Озвучка.mp3"),
             caption="🎙 Озвучка готова. Послушай и выбери действие." + note +
                     (f"\n{escape(res['note'][:300])}" if res["note"] else ""),
@@ -15440,6 +15458,7 @@ async def narrator_voice(message: Message, revision: str = "") -> None:
                     speech = await shorts_daily.spoken_lines(current["clean"], careful=True)
                     current["speech"] = speech
                     current["ready"] = False
+                    current["revision"] = str(time.time_ns())
                     await set_shorts_setting(f"narrator_last:{message.chat.id}", json.dumps(current, ensure_ascii=False))
                     await narrator_render(message, current, speech)
                 with contextlib.suppress(TelegramBadRequest):
@@ -15447,6 +15466,9 @@ async def narrator_voice(message: Message, revision: str = "") -> None:
             except Exception as exc:
                 logging.exception("Narrator voice failed")
                 await _edit_quiet(status, f"❌ Озвучка не получилась: <code>{escape(_safe_err(exc)[:300])}</code>")
+                latest = await narrator_saved(message.chat.id)
+                if latest.get("revision"):
+                    await message.answer("Можно повторить озвучку.", reply_markup=narrator_keyboard(latest["revision"], ready=False))
     _run_job(voice_job)
 
 

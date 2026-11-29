@@ -11,7 +11,7 @@ docker compose exec -T bot python -c '
 import os,sys,tarfile
 os.chdir("/data")
 with tarfile.open(fileobj=sys.stdout.buffer,mode="w|gz") as archive:
-    for name in ("work","ready","library","voice_cache","spoken_cache.json"):
+    for name in ("work","ready","library","voice_cache","spoken_cache.json","voice_library","usage.json"):
         if os.path.exists(name): archive.add(name,arcname=name)
 ' > "$file.tmp"
 test -s "$file.tmp"

@@ -25,6 +25,7 @@ from PIL import Image
 
 from . import ai, clips, imgsearch, lumean, news, pronounce, project, scene_planner, stressdb, tgsearch, tmdb, wiki
 from . import music as musiclib
+from . import usage, voice_library
 from . import process as media_process
 from .cards import card_overlay, make_card, make_cover
 
@@ -1231,6 +1232,9 @@ async def spoken_lines(lines: list[str], careful: bool = False) -> list[str]:
     cache = _spoken_cache()
     keys = [_spoken_key(text, careful) for text in texts]
     todo = [i for i, key in enumerate(keys) if key not in cache]
+    if hits := len(keys) - len(todo):
+        usage.record("spoken_cache_hits", hits)
+        usage.record("spoken_cache_chars", sum(len(t) for t, k in zip(texts, keys) if k in cache))
     for i, key in enumerate(keys):
         if key in cache:
             texts[i] = cache[key]
@@ -1256,12 +1260,12 @@ async def spoken_lines(lines: list[str], careful: bool = False) -> list[str]:
 
 DATA_DIR = Path(os.getenv("VKINO_DATA", "/tmp/kinomir_data"))  # в Docker — том, переживает обновления бота
 VOICE_CACHE = DATA_DIR / "voice_cache"
-VOICE_CACHE_MAX = 4000  # фраз (~150 МБ); старые удаляем
+VOICE_CACHE_MAX = 20000  # максимум фраз; дополнительно лимит 1 ГиБ и резерв диска
 voice_cache_hits = 0  # сколько фраз последней озвучки взято из кэша (не оплачено заново)
 voice_fresh: list[int] = []  # номера фраз последней озвучки, озвученных заново (не из кэша)
 last_voice: dict[str, Any] = {}  # разметка последней озвучки (synthesize) — сохраняется в проект ролика
 SPOKEN_CACHE = DATA_DIR / "spoken_cache.json"
-SPOKEN_CACHE_MAX = 6000  # фраз; старые выкидываем
+SPOKEN_CACHE_MAX = 50000  # фраз; старые выкидываем
 
 
 def _spoken_key(text: str, careful: bool) -> str:
@@ -1305,13 +1309,20 @@ async def _lumean_cached(speak: list[str], parts: list[Path], work: Path, pause:
     keys = [_voice_key(t, pause) for t in texts]
     todo = []
     for i, key in enumerate(keys):
-        if key.exists() and key.stat().st_size > 1000:
+        approved = voice_library.pinned(key)
+        if voice_library.usable(approved):
+            shutil.copyfile(approved, parts[i])
+        elif voice_library.usable(key):
             shutil.copyfile(key, parts[i])
-            os.utime(key)  # нужная фраза — свежая, при чистке кэша удаляются давно не нужные
+            os.utime(key)  # недавно использованная фраза
         else:
             todo.append(i)
     voice_cache_hits = len(speak) - len(todo)
     voice_fresh = list(todo)
+    if voice_cache_hits:
+        usage.record("voice_cache_hits", voice_cache_hits)
+        misses = set(todo)
+        usage.record("voice_cache_chars", sum(len(t) for i, t in enumerate(texts) if i not in misses))
     if not todo:
         return
     await lumean.synthesize([texts[i] for i in todo], [parts[i] for i in todo], work, pause)
@@ -1322,9 +1333,7 @@ async def _lumean_cached(speak: list[str], parts: list[Path], work: Path, pause:
         for i in todo:
             if i not in skip and parts[i].exists() and parts[i].stat().st_size > 1000:
                 shutil.copyfile(parts[i], keys[i])
-        files = sorted(VOICE_CACHE.glob("*.mp3"), key=lambda f: f.stat().st_mtime)
-        for old in files[:max(0, len(files) - VOICE_CACHE_MAX)]:
-            old.unlink(missing_ok=True)
+        voice_library.trim_audio(VOICE_CACHE, VOICE_CACHE_MAX)
     except OSError as exc:
         log.info("shorts: voice cache write failed: %s", exc)
 

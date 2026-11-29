@@ -16,7 +16,7 @@ from html import unescape
 from pathlib import Path
 from typing import Any
 
-from . import ai, daily
+from . import ai, daily, usage, voice_library
 
 MAX_CHARS = 20000
 LINE = 220
@@ -58,11 +58,25 @@ async def prepare(key: str, text: str) -> dict[str, Any]:
     if not lines:
         raise ValueError("пустой текст")
     clean, fixes = list(lines), []
-    for k in range(0, len(lines), 40):  # большой сценарий — частями, чтобы ИИ не сбился со счёта фраз
-        res = await ai.edit_lines(key, lines[k:k + 40])
+    cache = voice_library.editor_cache()
+    changed = False
+    for k in range(0, len(lines), 40):  # сохраняем контекст целого блока, не угадываем падеж по отдельному слову
+        batch = lines[k:k + 40]
+        ident = voice_library.editor_key(ai.EDITOR_VERSION, batch)
+        res = cache.get(ident)
+        if isinstance(res, (list, tuple)) and len(res) == 2 and isinstance(res[0], list) and len(res[0]) == len(batch) and isinstance(res[1], list):
+            usage.record("editor_cache_hits", len(batch))
+            usage.record("editor_cache_chars", sum(map(len, batch)))
+        else:
+            res = await ai.edit_lines(key, batch)
+            if res:
+                cache[ident] = res
+                changed = True
         if res:
             clean[k:k + 40], part = res
             fixes += part
+    if changed:
+        voice_library.save_editor(cache)
     daily.stressed.clear()
     speech = await daily.spoken_lines(clean, careful=True)
     return {"clean": clean, "speech": speech, "fixes": fixes,

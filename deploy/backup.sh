@@ -20,6 +20,30 @@ else
   status=""
 fi
 
+# Weekly voice-only backup, with an atomic rolling archive and disk headroom.
+# Database dump above preserves the pronunciation dictionary.
+if [ "$(date +%u)" = "1" ]; then
+  voicefile="$OUT/vkino-voice-weekly.tar.gz"
+  if docker compose exec -T bot python -c '
+import os,shutil,sys,tarfile
+os.chdir("/data")
+names=("voice_cache","spoken_cache.json","voice_library","usage.json")
+def size(p):
+    return sum(os.path.getsize(os.path.join(r,f)) for r,_,fs in os.walk(p) for f in fs) if os.path.isdir(p) else os.path.getsize(p) if os.path.isfile(p) else 0
+if shutil.disk_usage("/data").free < sum(size(n) for n in names) + 2*1024**3:
+    sys.exit("Not enough disk space for safe voice backup")
+with tarfile.open(fileobj=sys.stdout.buffer,mode="w|gz") as archive:
+    for name in names:
+        if os.path.exists(name): archive.add(name,arcname=name)
+' > "$voicefile.tmp" && [ -s "$voicefile.tmp" ]; then
+    mv "$voicefile.tmp" "$voicefile"
+    echo "Weekly voice library backup OK: $voicefile"
+  else
+    rm -f "$voicefile.tmp"
+    echo "Weekly voice library backup failed; prior backup retained"
+  fi
+fi
+
 token=$(grep -E '^BOT_TOKEN=' .env | head -1 | cut -d= -f2- | tr -d "\"' \r")
 admins=$(grep -E '^ADMIN_IDS=' .env | head -1 | cut -d= -f2- | tr -d "\"' \r")
 admin=${admins%%,*}
