@@ -2,7 +2,7 @@
 
 Два кошелька:
 - "ai"  — всё, кроме озвучки: текст и Vision (Gemini, Lumean LLM), картинки, музыка, платный веб-поиск;
-- "tts" — озвучка (Lumean / ElevenLabs): свой лимит, чтобы шортсы не вставали из-за постов и наоборот.
+- "tts" — озвучка (Lumean / ElevenLabs): отдельный учёт без внутреннего месячного лимита.
 
 Как работает: guard(pool, op, estimate) → под блокировкой (asyncio + pg_advisory_xact_lock) считаем потрачено +
 зарезервировано за месяц; не влезает оценка — BudgetExceeded, запрос не делается. Влезает — строка ai_usage
@@ -35,9 +35,9 @@ def _env_float(name: str, default: float | None = None) -> float | None:
 
 
 # По умолчанию ограничиваем платные AI-вызовы ≈$3/мес (оценка, не тариф провайдера).
-# Озвучка: отдельный месячный лимит соответствует объёму подписки Lumean.
+# Озвучка: лимит провайдера действует сам, бот только учитывает расходы.
 LIMITS = {"ai": _env_float("AI_MONTHLY_BUDGET_USD", 3.0) or 3.0,
-          "tts": _env_float("TTS_MONTHLY_BUDGET_USD", 1.2) or 1.2}
+          "tts": None}
 # Одобренное повышение на ноябрь. Месяц в журнале Docker/PostgreSQL отсчитывается по UTC.
 _AI_LIMIT_NOVEMBER_2026 = 15.0
 POOL_NAMES = {"ai": "ИИ, картинки, музыка", "tts": "озвучка"}
@@ -212,7 +212,9 @@ async def status_lines() -> list[str]:
                    + (" — лимит исчерпан" if used >= limit else ""))
     tts_limit = LIMITS["tts"]
     per_1k = price("lumean_tts_per_1k")
-    if per_1k:
+    if tts_limit is None:
+        out.append("🗣 Озвучка: без внутреннего лимита; действует баланс и лимит Lumean.")
+    elif per_1k:
         left = max(0.0, tts_limit - await spent("tts"))
         out.append(f"🗣 Озвучки осталось ≈ {int(left / per_1k * 1000):,} символов в этом месяце".replace(",", " ")
                    + " (≈ столько же токенов подписки Lumean)")
