@@ -291,10 +291,11 @@ def test_budget_november_override_expires():
     assert budget.monthly_limit("ai", date(2026, 11, 1)) == 15
     assert budget.monthly_limit("ai", date(2026, 11, 30)) == 15
     assert budget.monthly_limit("ai", date(2026, 12, 1)) == budget.LIMITS["ai"]
-    assert budget.monthly_limit("tts", date(2026, 11, 23)) == budget.LIMITS["tts"]
+    assert budget.monthly_limit("tts", date(2026, 11, 23)) is None
+    assert budget.monthly_limit("tts", date(2026, 12, 1)) is None
 
 
-def test_budget_caps_paid_ai_and_limits_tts(monkeypatch):
+def test_budget_caps_paid_ai_but_only_tracks_tts(monkeypatch):
     import asyncio
 
     import pytest
@@ -350,7 +351,7 @@ def test_budget_caps_paid_ai_and_limits_tts(monkeypatch):
 
     monkeypatch.setattr(budget, "_pool_getter", lambda: pool)
     monkeypatch.setattr(budget, "_warned", set())
-    monkeypatch.setitem(budget.LIMITS, "tts", 1.0)
+    monkeypatch.setitem(budget.LIMITS, "tts", None)
     monkeypatch.setitem(budget.LIMITS, "ai", 3.0)
     monkeypatch.setattr(budget, "monthly_limit", budget.LIMITS.get)
     monkeypatch.setattr(budget, "on_warning", warn)
@@ -368,17 +369,18 @@ def test_budget_caps_paid_ai_and_limits_tts(monkeypatch):
             pass
         async with budget.guard("tts", "tts", 0.9):
             pass
-        with pytest.raises(budget.BudgetExceeded):
-            async with budget.guard("tts", "tts", 0.2):
-                pytest.fail("Озвучка сверх лимита не должна запускаться")
+        async with budget.guard("tts", "tts", 0.5):
+            pass
+        assert await budget.spent("tts") == pytest.approx(1.4)
+        assert any("без внутреннего лимита" in line for line in await budget.status_lines())
         with pytest.raises(RuntimeError):
             async with budget.guard("ai", "gemini", 0.1):
                 raise RuntimeError("сбой")
         with pytest.raises(budget.BudgetExceeded):
             await budget.reserve("ai", "pending", 20.0)
         assert await budget.spent("ai") == pytest.approx(2.5)
-        assert await budget.weekly_spending() == pytest.approx({"ai": 2.5, "tts": 0.9})
-        assert len(warnings) == 2 and any("озвучка" in w for w in warnings)
+        assert await budget.weekly_spending() == pytest.approx({"ai": 2.5, "tts": 1.4})
+        assert len(warnings) == 1 and "ИИ" in warnings[0]
 
     asyncio.run(run())
 
