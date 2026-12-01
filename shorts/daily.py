@@ -1240,24 +1240,30 @@ async def spoken_lines(lines: list[str], careful: bool = False, *, ai_timeout: f
         if key in cache:
             texts[i] = cache[key]
     if todo:
+        model_report: dict = {}
         try:  # не задерживаем сборку, если ИИ тормозит
             if ai_timeout is None:
                 fixed = await asyncio.wait_for(ai.spoken_form([texts[i] for i in todo], premium=careful),
                                                timeout=120 if careful else 60)
             elif ai_timeout > 0:
-                fixed = await asyncio.wait_for(ai.spoken_form([texts[i] for i in todo], premium=careful, allow_paid=False),
-                                               timeout=ai_timeout)
+                with ai.narrator_route() as model_report:
+                    fixed = await asyncio.wait_for(ai.spoken_form([texts[i] for i in todo], premium=careful, allow_paid=False),
+                                                   timeout=max(ai_timeout, ai.NARRATOR_TIMEOUT))
             else:
                 fixed = None
         except asyncio.TimeoutError:
             fixed = None
         if not fixed and notices is not None:
-            notices.append("ИИ не подготовил произношение вовремя — применён локальный словарь.")
+            notices.append("ИИ не подготовил произношение — бесплатные модели недоступны или не уложились в лимит. Применён локальный словарь.")
+        elif fixed and notices is not None and model_report.get("model"):
+            notices.append("Произношение подготовил ИИ: " + model_report["model"])
         for i, text in zip(todo, fixed or []):
             texts[i] = pronounce.apply(text)  # ИИ мог потерять знак ударения из словаря — ставим снова
             cache[keys[i]] = texts[i]
         if fixed:
             _save_spoken_cache(cache)
+    elif notices is not None and lines:
+        notices.append("Произношение: сохранённый результат (кэш).")
     out = [_speakable(pronounce.plain_russian(text)) for text in texts]
     # на проверку автору — ударения ИИ и словаря (имена, редкие слова); от нейросети во всех словах — не шлём
     for text in out:
