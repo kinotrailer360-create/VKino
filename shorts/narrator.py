@@ -61,8 +61,9 @@ async def prepare(key: str, text: str) -> dict[str, Any]:
     clean, fixes = list(lines), []
     cache = voice_library.editor_cache()
     changed = False
+    models: set[str] = set()
     notices: list[str] = []
-    deadline = asyncio.get_running_loop().time() + 25
+    deadline = asyncio.get_running_loop().time() + ai.NARRATOR_TIMEOUT
     for k in range(0, len(lines), 40):  # сохраняем контекст целого блока, не угадываем падеж по отдельному слову
         batch = lines[k:k + 40]
         ident = voice_library.editor_key(ai.EDITOR_VERSION, batch)
@@ -72,10 +73,13 @@ async def prepare(key: str, text: str) -> dict[str, Any]:
             usage.record("editor_cache_chars", sum(map(len, batch)))
         else:
             remaining = deadline - asyncio.get_running_loop().time()
-            try:
-                res = await asyncio.wait_for(ai.edit_lines(key, batch, allow_paid=False), timeout=remaining) if remaining > 0 else None
-            except asyncio.TimeoutError:
-                res = None
+            with ai.narrator_route() as report:
+                try:
+                    res = await asyncio.wait_for(ai.edit_lines(key, batch, allow_paid=False), timeout=remaining) if remaining > 0 else None
+                except asyncio.TimeoutError:
+                    res = None
+                if res and report.get("model"):
+                    models.add(report["model"])
             if res:
                 cache[ident] = res
                 changed = True
@@ -86,8 +90,12 @@ async def prepare(key: str, text: str) -> dict[str, Any]:
             fixes += part
     if changed:
         voice_library.save_editor(cache)
+    if models:
+        notices.append("Текст проверен ИИ: " + ", ".join(sorted(models)))
+    elif not notices:
+        notices.append("Текст проверен: сохранённый результат (кэш).")
     daily.stressed.clear()
-    speech = await daily.spoken_lines(clean, careful=True, ai_timeout=20, notices=notices)
+    speech = await daily.spoken_lines(clean, careful=True, ai_timeout=ai.NARRATOR_TIMEOUT, notices=notices)
     return {"clean": clean, "speech": speech, "fixes": fixes, "notices": notices,
             "stressed": sorted(daily.stressed, key=str.lower)}
 
