@@ -64,6 +64,7 @@ from shorts import publications as shorts_publications
 from shorts import fsm_pg as shorts_fsm
 from shorts import narrator as shorts_narrator
 from shorts import voice_library as shorts_voice_library
+from shorts import drive_export as shorts_drive_export
 from shorts import yttrailers as shorts_yttrailers
 from shorts import tgsearch as shorts_tgsearch
 from shorts import postcard as shorts_postcard
@@ -14902,7 +14903,7 @@ async def post_buttons(callback: CallbackQuery, state: FSMContext) -> None:
     if action == "nar":
         await narrator_start(message, state)
         return
-    if kind in {"narv", "naredit", "narfix", "narinton", "narok"}:
+    if kind in {"narv", "naredit", "narfix", "narinton", "narok", "nardrive"}:
         await narrator_action(message, state, kind, arg)
         return
     if action == "wvre":
@@ -15312,7 +15313,21 @@ async def narrator_action(message: Message, state: FSMContext, action: str, revi
             return
         await state.clear()
         await message.answer("✅ Озвучка утверждена. " + note,
-                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[_btn("🆕 Новый текст", "pt:nar")]]))
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                                 [_btn("☁️ На Google Диск / монтаж", f"pt:nardrive:{revision}")],
+                                 [_btn("🆕 Новый текст", "pt:nar")],
+                             ]))
+    elif action == "nardrive":
+        if not saved.get("ready") or message.chat.type != "private":
+            return
+        async with narrator_lock:
+            wait = await message.answer("☁️ Передаю утверждённый MP3 на Google Диск…")
+            ok, note = await shorts_drive_export.export_approved(message.chat.id, revision)
+            if ok:
+                await _edit_quiet(wait, "✅ MP3 на Google Диске: KinoMir360 / 01_VOICE_INBOX / " + escape(note)
+                                  + "\nГотов к монтажу на домашнем ПК. Видео автоматически не создаётся.")
+            else:
+                await _edit_quiet(wait, "⚠️ " + escape(note))
     elif action in {"naredit", "narinton"}:
         await state.clear()
         await state.set_state(PostState.narrate)
