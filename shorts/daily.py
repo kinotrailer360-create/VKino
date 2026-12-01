@@ -1220,6 +1220,23 @@ def _keep_spoken_emphasis(source: str, spoken: str) -> str:
     return stem + ending[1] + spoken[len(stem):]
 
 
+def _spoken_batches(texts: list[str], todo: list[int], limit: int = 550) -> list[list[int]]:
+    """Keep echoed JSON comfortably below the reserve provider's 768-token ceiling."""
+    batches: list[list[int]] = []
+    batch: list[int] = []
+    size = 0
+    for i in todo:
+        cost = len(texts[i]) + 16
+        if batch and (size + cost > limit or len(batch) >= 8):
+            batches.append(batch)
+            batch, size = [], 0
+        batch.append(i)
+        size += cost
+    if batch:
+        batches.append(batch)
+    return batches
+
+
 async def spoken_lines(lines: list[str], careful: bool = False, *, ai_timeout: float | None = None,
                        notices: list[str] | None = None) -> list[str]:
     """Текст для голоса: словарь произношения, затем ИИ пишет числа словами в нужном падеже и латиницу
@@ -1240,28 +1257,51 @@ async def spoken_lines(lines: list[str], careful: bool = False, *, ai_timeout: f
         if key in cache:
             texts[i] = cache[key]
     if todo:
-        model_report: dict = {}
-        try:  # не задерживаем сборку, если ИИ тормозит
-            if ai_timeout is None:
-                fixed = await asyncio.wait_for(ai.spoken_form([texts[i] for i in todo], premium=careful),
-                                               timeout=120 if careful else 60)
-            elif ai_timeout > 0:
-                with ai.narrator_route() as model_report:
-                    fixed = await asyncio.wait_for(ai.spoken_form([texts[i] for i in todo], premium=careful, allow_paid=False),
-                                                   timeout=max(ai_timeout, ai.NARRATOR_TIMEOUT))
-            else:
+        completed = 0
+        models: set[str] = set()
+        if ai_timeout is None:
+            batches = [todo]
+            deadline = asyncio.get_running_loop().time() + (120 if careful else 60)
+        elif ai_timeout > 0:
+            batches = _spoken_batches(texts, todo)
+            deadline = asyncio.get_running_loop().time() + max(ai_timeout, ai.NARRATOR_TIMEOUT)
+        else:
+            batches = []
+            deadline = 0
+        for batch in batches:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                break
+            model_report: dict = {}
+            try:
+                if ai_timeout is None:
+                    fixed = await asyncio.wait_for(ai.spoken_form([texts[i] for i in batch], premium=careful),
+                                                   timeout=remaining)
+                else:
+                    with ai.narrator_route() as model_report:
+                        fixed = await asyncio.wait_for(
+                            ai.spoken_form([texts[i] for i in batch], premium=careful, allow_paid=False),
+                            timeout=remaining)
+            except asyncio.TimeoutError:
                 fixed = None
-        except asyncio.TimeoutError:
-            fixed = None
-        if not fixed and notices is not None:
-            notices.append("ИИ не подготовил произношение — бесплатные модели недоступны или не уложились в лимит. Применён локальный словарь.")
-        elif fixed and notices is not None and model_report.get("model"):
-            notices.append("Произношение подготовил ИИ: " + model_report["model"])
-        for i, text in zip(todo, fixed or []):
-            texts[i] = pronounce.apply(text)  # ИИ мог потерять знак ударения из словаря — ставим снова
-            cache[keys[i]] = texts[i]
-        if fixed:
+            if not fixed or len(fixed) != len(batch):
+                continue
+            if model_report.get("model"):
+                models.add(model_report["model"])
+            for i, corrected in zip(batch, fixed):
+                texts[i] = pronounce.apply(corrected)
+                cache[keys[i]] = texts[i]
+            completed += len(batch)
+        if completed:
             _save_spoken_cache(cache)
+        if notices is not None:
+            if models:
+                notices.append("Произношение подготовил ИИ: " + ", ".join(sorted(models)))
+            if completed < len(todo):
+                notices.append(
+                    f"ИИ подготовил произношение для {completed} из {len(todo)} новых фраз; "
+                    "для остальных применён локальный словарь."
+                )
     elif notices is not None and lines:
         notices.append("Произношение: сохранённый результат (кэш).")
     out = [_speakable(pronounce.plain_russian(text)) for text in texts]
