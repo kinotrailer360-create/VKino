@@ -1,5 +1,5 @@
 import asyncio
-from shorts import ai, daily, narrator
+from shorts import ai, daily
 
 def test_free_route_skips_cooldown_and_reports(monkeypatch):
     monkeypatch.setattr(ai, "RESERVE_KEY", "test")
