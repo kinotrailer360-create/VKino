@@ -9,6 +9,8 @@ RESERVE_AI_URL. Без ключей или при ошибке функции в
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 import base64
 import io
 import json
@@ -526,7 +528,10 @@ async def _ask_key(key: str, parts: list[dict[str, Any]], search: bool, wait_min
         if cand.get("finishReason") == "MAX_TOKENS":
             raise OutputTruncated(f"Gemini: ответ обрезан ({model})")
         if not search:
-            return json.loads(cand["content"]["parts"][0]["text"])
+            result = json.loads(cand["content"]["parts"][0]["text"])
+            if (report := _narrator_context.get()) is not None:
+                report["gemini_model"] = model
+            return result
         result = _json_from("".join(str(p.get("text") or "") for p in cand["content"]["parts"]))
         chunks = (cand.get("groundingMetadata") or {}).get("groundingChunks") or []
         sources = [str((c.get("web") or {}).get("title") or "") for c in chunks]
@@ -702,6 +707,78 @@ async def _ask_studio_vision(prompt: str, image: Image.Image) -> Any:
     return _json_from(answer)
 
 
+# Isolated text-only route for Narrator. Other bot jobs retain their existing routing.
+NARRATOR_TIMEOUT = 120
+_narrator_context: ContextVar[dict[str, Any] | None] = ContextVar("narrator_context", default=None)
+_narrator_gate = asyncio.Lock()
+
+
+@contextmanager
+def narrator_route():
+    report: dict[str, Any] = {}
+    token = _narrator_context.set(report)
+    try:
+        yield report
+    finally:
+        _narrator_context.reset(token)
+
+
+async def _narrator_free(key: str, parts: list[dict[str, Any]], prompt: str) -> Any:
+    """Budgeted free-only text route; preserve enough time for fallback providers."""
+    report = _narrator_context.get()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + NARRATOR_TIMEOUT - 1
+    errors: list[str] = []
+    async with _narrator_gate:
+        async def attempt(name, call, cap, model):
+            if why := cooling(name):
+                errors.append(why)
+                return None
+            remaining = min(cap, deadline - loop.time())
+            if remaining <= 0:
+                return None
+            try:
+                result = await asyncio.wait_for(call(), remaining)
+            except asyncio.TimeoutError:
+                errors.append(f"{name}: тайм-аут")
+                log.warning("narrator: %s timeout after %.1fs", name, remaining)
+                return None
+            except Exception as exc:
+                errors.append(str(exc))
+                log.warning("narrator: %s failed: %s", name, exc)
+                return None
+            if result is not None and report is not None:
+                report["model"] = model() if callable(model) else model
+            return result
+
+        # Groq tends to finish short text tasks quickly; its existing daily quota
+        # cooldown is shared with the rest of the bot. Gemini gets a bounded turn.
+        if RESERVE_KEY:
+            result = await attempt("reserve", lambda: _ask_reserve(prompt), 18, RESERVE_MODEL)
+            if result is not None:
+                return result
+        if key and time.monotonic() >= _slow_until:
+            result = await attempt("gemini", lambda: _ask(key, parts), 22,
+                                   lambda: (report or {}).get("gemini_model", MODEL))
+            if result is not None:
+                return result
+        if BEAT_KEY:
+            async def beat():
+                # Do not let a manually configured paid Beat model bypass free-only mode.
+                model = BEAT_MODEL if BEAT_MODEL.endswith("-free") else await _pick_beat_model()
+                if not model.endswith("-free"):
+                    raise AIError("BeatAPI: бесплатная модель не найдена")
+                if report is not None:
+                    report["beat_model"] = model
+                return await _ask_beat(prompt, model=model, max_tokens=8000,
+                                       timeout=max(1, int(deadline - loop.time())))
+            result = await attempt("beat", beat, NARRATOR_TIMEOUT,
+                                   lambda: (report or {}).get("beat_model", "BeatAPI"))
+            if result is not None:
+                return result
+    raise AllBusy("; ".join(errors) or "Бесплатные модели не ответили", retry_in())
+
+
 async def _with_reserve(key: str, gemini_parts: list[dict[str, Any]], prompt: str,
                         image: Image.Image | None = None, premium: bool = False,
                         reserve_max_tokens: int = RESERVE_MAX_OUTPUT_TOKENS,
@@ -710,6 +787,9 @@ async def _with_reserve(key: str, gemini_parts: list[dict[str, Any]], prompt: st
     """В balanced сначала все бесплатные модели; Lumean только для premium/essential
     при их недоступности. Vision/optional проверки НЕ получают платный fallback.
     Другие режимы сохраняют прежний порядок провайдеров."""
+    if _narrator_context.get() is not None and not allow_paid and image is None and all(
+            set(part) == {"text"} for part in gemini_parts):
+        return await _narrator_free(key, gemini_parts, prompt)
     errors = []
     # картинки в запросе, а листа для резервных моделей нет — сильной модели нечего показать, сразу Gemini
     if image is None:
