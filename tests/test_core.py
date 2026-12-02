@@ -583,10 +583,10 @@ def test_spoken_form_is_cached(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ai, "spoken_form", fake)
     monkeypatch.setattr(daily, "_accent", no_accent)
-    first = asyncio.run(daily.spoken_lines(["Привет", "Пока"], careful=True))
-    second = asyncio.run(daily.spoken_lines(["Привет", "Пока", "Новая"], careful=True))
+    first = asyncio.run(daily.spoken_lines(["TestAlpha", "TestBeta"], careful=True))
+    second = asyncio.run(daily.spoken_lines(["TestAlpha", "TestBeta", "TestGamma"], careful=True))
     assert second[:2] == first
-    assert calls == [["Привет", "Пока"], ["Новая"]]
+    assert calls == [["TestAlpha", "TestBeta"], ["TestGamma"]]
 
 
 def test_spoken_lines_keep_question_and_exclamation_from_cached_text(tmp_path, monkeypatch):

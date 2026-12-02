@@ -319,7 +319,8 @@ def parse_pairs(text: str) -> list[tuple[str, str]]:
     слове слева (произношение того же слова), остальное — следующее слово. Раньше вся строка после первого «=»
     становилась одним значением, и голос зачитывал весь список."""
     pairs: list[tuple[str, str]] = []
-    for line in text.splitlines():
+    for line in re.split(r"[|\n\r]+", text):
+        line = re.sub(r"^\s*/say(?:@\w+)?\s+", "", line.strip(), flags=re.IGNORECASE)
         parts = [x.strip() for x in line.split("=")]
         if len(parts) < 2:
             continue
@@ -339,20 +340,39 @@ def parse_pairs(text: str) -> list[tuple[str, str]]:
 def repair(table: dict[str, str]) -> dict[str, str]:
     """Словарь, в который попало «слово = а Б = в» одной записью, — разложить на пары."""
     fixed: dict[str, str] = {}
+    # Сначала восстанавливаем старые испорченные записи, затем корректные
+    # ручные записи имеют приоритет (ничего не теряем при миграции).
+    clean = {}
     for key, value in table.items():
-        if "=" in value:
-            fixed.update(parse_pairs(f"{key} = {value}"))
-        else:
-            fixed[key] = value
+        key1 = re.sub(r"^\s*/say(?:@\w+)?\s+", "", key.strip().strip("|").strip(), flags=re.IGNORECASE)
+        value1 = value.strip().strip("|").strip()
+        if "=" in value1:
+            fixed.update(parse_pairs(f"{key1} = {value1}"))
+        elif key1 and value1:
+            if key1 == key and value1 == value:
+                clean[key1] = value1
+            else:
+                fixed[key1] = value1
+    fixed.update(clean)
+    # Исправление конкретной старой опечатки: лишняя буква «я» из /say.
+    if fixed.get("отправляются") == "отправляЯются":
+        fixed["отправляются"] = "отправля́ются"
     return fixed
 
 
 def apply(text: str, extra: dict[str, str] | None = None) -> str:
     """Заменяет слова на их произношение; длинные варианты — первыми (HBO Max раньше HBO)."""
-    table = {**DEFAULT, **CUSTOM, **(extra or {})}
+    manual = {**CUSTOM, **(extra or {})}
+    # Пользовательский словарь важнее встроенного независимо от регистра.
+    manual_keys = {w.casefold() for w in manual}
+    table = {**{k: v for k, v in DEFAULT.items() if k.casefold() not in manual_keys}, **manual}
     for word in sorted(table, key=len, reverse=True):
         # «IMAX-камера» тоже заменяем; слово, где ударение уже стоит («кобуре́»), второй раз не трогаем
-        pattern = rf"(?<![\w-]){re.escape(word)}(?![\w{STRESS}])"
+        spelling = re.escape(word)
+        if word in manual:
+            # Ручная замена должна находить слово даже с чужим ударением.
+            spelling = "".join(re.escape(c) + (rf"{STRESS}?" if c.upper() in VOWELS else "") for c in word)
+        pattern = rf"(?<![\w-]){spelling}(?![\w{STRESS}])"
         # аббревиатуры (DC, IMAX) и «О Коннор» (не «о Конноре» — «про Коннора») — строго как в словаре
         flags = 0 if word.isupper() or word.startswith("О ") else re.IGNORECASE
         text = re.sub(pattern, lambda m, w=word: _keep_case(m.group(0), mark_stress(table[w])), text, flags=flags)
@@ -643,6 +663,37 @@ def plain_russian(text: str) -> str:
 
 def needs_rewrite(text: str) -> bool:
     return bool(re.search(r"[0-9A-Za-z]", text))
+
+
+def preserve_prepared_russian(source: str, candidate: str) -> str:
+    """ИИ может развернуть цифры/латиницу, но не менять уже подготовленные русские слова.
+    Включая ручные фонетические замены, регистр, ё и ударения.
+    Если сопоставление ненадёжно — безопасный локальный исходник.
+    """
+    from difflib import SequenceMatcher
+
+    token = re.compile(rf"[А-Яа-яЁё{STRESS}]+")
+    left, right = list(token.finditer(source)), list(token.finditer(candidate))
+    def plain(m):
+        return m.group().replace(STRESS, "").casefold()
+    pairs = {}
+    for i, j, count in SequenceMatcher(None, [plain(m) for m in left],
+                                        [plain(m) for m in right], autojunk=False).get_matching_blocks():
+        for k in range(count):
+            pairs[j + k] = left[i + k].group()
+    if len(pairs) != len(left):
+        return source
+    out = []
+    pos = 0
+    for j, match in enumerate(right):
+        out.append(candidate[pos:match.start()])
+        word = match.group()
+        # Новые строчные слова (например числительные) не нагружаем
+        # дополнительными ударениями ИИ. Существующие возвращаем точно.
+        out.append(pairs.get(j, word if word[:1].isupper() else word.replace(STRESS, "")))
+        pos = match.end()
+    out.append(candidate[pos:])
+    return "".join(out)
 
 
 # ---------------------------------------------------------------- ударения от сервиса RUAccent

@@ -36,8 +36,8 @@ def test_narrator_pronunciation_uses_longer_budget(monkeypatch):
     monkeypatch.setattr(ai, "spoken_form", spoken)
     monkeypatch.setattr(daily, "_accent", accent)
     notices = []
-    result = asyncio.run(daily.spoken_lines(["Привет."], careful=True, ai_timeout=20, notices=notices))
-    assert result == ["Привет."]
+    result = asyncio.run(daily.spoken_lines(["Привет Example."], careful=True, ai_timeout=20, notices=notices))
+    assert result == [daily.pronounce.plain_russian("Привет Example.")]
     assert any("mock-free" in note for note in notices)
 
 

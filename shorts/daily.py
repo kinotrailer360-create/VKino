@@ -1244,18 +1244,19 @@ async def spoken_lines(lines: list[str], careful: bool = False, *, ai_timeout: f
     # даты и порядковые («4 сезон» → «четвёртый сезон», «2-й» → «второй») — сразу, до ИИ: ИИ их иногда
     # читает количественными («четыре сезон»)
     texts = [pronounce.dates(pronounce.numbers(pronounce.apply(text))) for text in lines]
-    # ИИ правит все фразы: числа и латиница — словами, а ещё ставит ударения в именах и редких словах.
+    # Уже подготовленный русский текст не отдаём ИИ: он может испортить ручные ударения.
     # Ответ ИИ запоминается по фразе: при переозвучке та же фраза даёт тот же текст для голоса — и берётся из
     # кэша озвучки бесплатно, а заново ИИ и голос делают только фразы, которые исправили (/say, правка текста)
     cache = _spoken_cache()
     keys = [_spoken_key(text, careful) for text in texts]
-    todo = [i for i, key in enumerate(keys) if key not in cache]
-    if hits := len(keys) - len(todo):
-        usage.record("spoken_cache_hits", hits)
-        usage.record("spoken_cache_chars", sum(len(t) for t, k in zip(texts, keys) if k in cache))
-    for i, key in enumerate(keys):
-        if key in cache:
-            texts[i] = cache[key]
+    need = [i for i, text in enumerate(texts) if pronounce.needs_rewrite(text)]
+    todo = [i for i in need if keys[i] not in cache]
+    cached = [i for i in need if keys[i] in cache]
+    if cached:
+        usage.record("spoken_cache_hits", len(cached))
+        usage.record("spoken_cache_chars", sum(len(texts[i]) for i in cached))
+    for i in cached:
+        texts[i] = pronounce.preserve_prepared_russian(texts[i], cache[keys[i]])
     if todo:
         completed = 0
         models: set[str] = set()
@@ -1289,7 +1290,7 @@ async def spoken_lines(lines: list[str], careful: bool = False, *, ai_timeout: f
             if model_report.get("model"):
                 models.add(model_report["model"])
             for i, corrected in zip(batch, fixed):
-                texts[i] = pronounce.apply(corrected)
+                texts[i] = pronounce.preserve_prepared_russian(texts[i], pronounce.apply(corrected))
                 cache[keys[i]] = texts[i]
             completed += len(batch)
         if completed:
@@ -1303,7 +1304,8 @@ async def spoken_lines(lines: list[str], careful: bool = False, *, ai_timeout: f
                     "для остальных применён локальный словарь."
                 )
     elif notices is not None and lines:
-        notices.append("Произношение: сохранённый результат (кэш).")
+        notices.append("Произношение: локальный словарь; ручные ударения сохранены." if not need
+                       else "Произношение: локальный словарь и сохранённый результат (кэш).")
     out = [_speakable(pronounce.plain_russian(text)) for text in texts]
     # на проверку автору — ударения ИИ и словаря (имена, редкие слова); от нейросети во всех словах — не шлём
     for text in out:
@@ -1332,7 +1334,7 @@ SPOKEN_CACHE_MAX = 50000  # фраз; старые выкидываем
 
 
 def _spoken_key(text: str, careful: bool) -> str:
-    return hashlib.sha1(f"s1|{int(careful)}|{text}".encode("utf-8")).hexdigest()
+    return hashlib.sha1(f"s2|{int(careful)}|{text}".encode("utf-8")).hexdigest()
 
 
 def _spoken_cache() -> dict[str, str]:
@@ -1417,9 +1419,9 @@ async def _accent(texts: list[str]) -> list[str]:
     """Ударения во всех обычных словах от нейросети RUAccent (если сервис включён). Не ответил — без них."""
     global accent_note
     url = accent_url()
-    if not texts:
+    if not texts or stress_mode != "all":
         return texts
-    if not url and (stress_mode != "all" or os.getenv("STRESS_DICT", "1") == "0"):
+    if not url and os.getenv("STRESS_DICT", "1") == "0":
         return texts  # ударения во всех словах — только в режиме all (голос от них сбивается)
     if not url:  # без сервиса — словарь ударений на диске (3 млн словоформ, почти без памяти)
         if not await stressdb.ready(DATA_DIR):
