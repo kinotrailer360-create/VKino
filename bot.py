@@ -296,6 +296,8 @@ class ShortsState(StatesGroup):
     music_own = State()
     music_prompt = State()
     music_confirm = State()
+    music_batch_prompt = State()
+    music_batch_confirm = State()
     clone_audio = State()
     fact_channels = State()
     fact_channels_add = State()
@@ -9412,6 +9414,15 @@ async def shorts_panel(
     elif data == "sh:ai":
         await ai_status_action(message)
     elif data == "sh:musicgen":
+        await state.clear()
+        await show("🎵 <b>Создание музыки Lumean</b>\n\nОдин инструментальный трек или единая дорожка по таймкодам фильма.", InlineKeyboardMarkup(inline_keyboard=[[_btn("🎵 Один трек", "sh:musicone")], [_btn("🎬 Музыка на весь фильм", "sh:musicbatch")], [_btn("⬅️ Назад", "sh:menu")]]))
+    elif data == "sh:musicbatch":
+        await state.clear()
+        await state.set_state(ShortsState.music_batch_prompt)
+        await show("🎬 <b>Музыка на весь фильм</b>\n\nПришли одним сообщением все интервалы и промпты, каждый с новой строки:\n<code>00:00-01:30 | Epic cinematic strings, no vocals\n01:30-03:00 | Dark suspenseful ambient, no vocals</code>\n\nБез пропусков и наложений, до 24 частей и 45 минут. Бот сделает один 30-секундный инструментал на часть, продлит с плавными стыками и соберёт один MP3.", InlineKeyboardMarkup(inline_keyboard=[[_btn("Отмена", "sh:musicgen")]]))
+    elif data.startswith("sh:musicbatch:"):
+        await custom_music_batch_start(message, state, data)
+    elif data == "sh:musicone":
         if not shorts_lumean.enabled():
             await message.answer("❌ Ключ Lumean не настроен.")
             return
@@ -9664,6 +9675,97 @@ async def custom_music_job(message: Message, status: Message, prompt: str, secon
         logging.exception("Custom Lumean music failed")
         await message.answer("❌ Музыка не получилась: " + escape(_safe_err(exc)[:300]) +
                              "\nПроверь заказ в Lumean перед повтором.", reply_markup=keyboard)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+@router.message(ShortsState.music_batch_prompt, F.text, ~F.text.startswith("/"))
+async def custom_music_batch_prompt(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    from shorts import music_batch
+    try:
+        sections = music_batch.parse_plan(message.text or "")
+    except ValueError as exc:
+        await message.answer(escape(str(exc)))
+        return
+    token = str(message.message_id)
+    await state.update_data(music_batch_plan=message.text, music_batch_token=token)
+    await state.set_state(ShortsState.music_batch_confirm)
+    total = sections[-1][1]
+    await message.answer(
+        f"🎬 Частей: {len(sections)}. Длина: {total // 60}:{total % 60:02d}. "
+        f"Платных генераций: {len(sections)} (по 1 на часть).\n"
+        "Промпты будут отправлены по очереди. Без автоматического повторного заказа при ошибке.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [_btn("✅ Создать всю дорожку", f"sh:musicbatch:{token}")],
+            [_btn("✏️ Изменить план", "sh:musicbatch"), _btn("Отмена", "sh:musicgen")]]))
+
+
+async def custom_music_batch_start(message: Message, state: FSMContext, data: str) -> None:
+    from shorts import music_batch
+    async with music_lock:
+        saved = await state.get_data()
+        if (await state.get_state() != ShortsState.music_batch_confirm.state or
+                data != "sh:musicbatch:" + str(saved.get("music_batch_token"))):
+            await message.answer("Этот план устарел. Открой «Музыка на весь фильм» заново.")
+            return
+        if music_jobs:
+            await message.answer("⏳ Другой музыкальный заказ уже выполняется.")
+            return
+        if not shorts_lumean.enabled():
+            await message.answer("❌ Ключ Lumean не настроен.")
+            return
+        try:
+            sections = music_batch.parse_plan(saved.get("music_batch_plan") or "")
+        except ValueError as exc:
+            await message.answer(escape(str(exc)))
+            return
+        await state.clear()
+        status = await message.answer(f"🎵 Запускаю {len(sections)} музыкальных генераций.")
+        task = asyncio.create_task(custom_music_batch_job(message, status, sections))
+        music_jobs.add(task)
+        task.add_done_callback(music_jobs.discard)
+
+
+async def custom_music_batch_job(message: Message, status: Message, sections: list) -> None:
+    from shorts import music_batch
+    work = SHORTS_DIR / "music_batch" / f"{message.chat.id}_{status.message_id}"
+    work.mkdir(parents=True, exist_ok=True)
+    tracks = []
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[_btn("🎬 Новый план", "sh:musicbatch")],
+                                                       [_btn("⬅️ YouTube и видео", "sh:menu")]])
+    try:
+        for i, (_, _, prompt) in enumerate(sections):
+            try:
+                await status.edit_text(f"🎵 Генерация {i+1}/{len(sections)}.")
+            except TelegramBadRequest:
+                pass
+            paths = await shorts_lumean.make_music(prompt + ", instrumental background for narration, no vocals",
+                                                  work, f"part_{i+1:02d}", 1)
+            if not paths:
+                raise RuntimeError(f"Lumean не прислал часть {i+1}")
+            tracks.append(paths[0])
+        try:
+            await status.edit_text("🎵 Собираю дорожку и плавные переходы.")
+        except TelegramBadRequest:
+            pass
+        out = await music_batch.assemble(sections, tracks, work)
+        await message.answer_audio(FSInputFile(out, filename="kinomir360_soundtrack.mp3"),
+                                   title="KinoMir360 — музыка на весь фильм", performer="Lumean",
+                                   caption="✅ Единая музыкальная дорожка по таймкодам. Настройки музыки роликов не изменены.",
+                                   reply_markup=keyboard)
+    except Exception as exc:
+        logging.exception("Lumean soundtrack failed")
+        await message.answer(f"❌ Дорожка не завершена. Готовых частей: {len(tracks)}/{len(sections)}. "
+                             + escape(_safe_err(exc)[:200]) + "\nПроверяй заказы в Lumean перед новым запуском.",
+                             reply_markup=keyboard)
+        # Сохраняем уже оплаченные результаты, выдавая их по отдельности при ошибке сборки/генерации.
+        for i, track in enumerate(tracks, 1):
+            try:
+                await message.answer_audio(FSInputFile(track, filename=f"soundtrack_part_{i:02d}.mp3"))
+            except Exception:
+                logging.exception("Could not deliver completed music part %s", i)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
