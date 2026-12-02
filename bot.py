@@ -294,6 +294,8 @@ class ShortsState(StatesGroup):
     feed_url = State()
     music_file = State()
     music_own = State()
+    music_prompt = State()
+    music_confirm = State()
     clone_audio = State()
     fact_channels = State()
     fact_channels_add = State()
@@ -9080,7 +9082,7 @@ def shorts_menu() -> InlineKeyboardMarkup:
             for k in holidays_now(datetime.now(MSK).date())]
     rows += [[_btn("🎬 Шортс: тема дня", "sh:go:"), _btn("🎞 Выпуск «Новости кино»", "pt:wv")],
              [_btn("✂️ Перемонтировать своё видео", "sh:remix")],
-             [_btn("🎙 Озвучка", "pt:nar")]]
+             [_btn("🎙 Озвучка", "pt:nar"), _btn("🎵 Создать музыку", "sh:musicgen")]]
     rows += [[_btn(SHORTS_SECTIONS[k][0] + " ▸", f"sh:sec:{k}")] for k in ("shorts", "long", "own", "facts")]
     rows += [[_btn(SHORTS_SECTIONS["tools"][0] + " ▸", "sh:sec:tools"), _btn("⚙️ Настройки ▸", "sh:settings")],
              [_btn("⬅️ В админку", "admin:home")]]
@@ -9409,6 +9411,15 @@ async def shorts_panel(
         await message.answer(f"✅ Вернул стандартный список: {len(shorts_tgsearch.DEFAULT_CHANNELS)} каналов.")
     elif data == "sh:ai":
         await ai_status_action(message)
+    elif data == "sh:musicgen":
+        if not shorts_lumean.enabled():
+            await message.answer("❌ Ключ Lumean не настроен.")
+            return
+        await state.clear()
+        await state.set_state(ShortsState.music_prompt)
+        await show("🎵 <b>Создать музыку через Lumean</b>\n\nПришли описание: жанр, настроение, инструменты, темп. Например: мрачная кинематографическая музыка, низкие струнные, плавное нарастание, без вокала.\n\nОдин инструментальный трек, 10–30 секунд. Заказ платный, только после выбора длительности.", InlineKeyboardMarkup(inline_keyboard=[[_btn("Отмена", "sh:menu")]]))
+    elif data.startswith("sh:musicgen:"):
+        await custom_music_start(message, state, data)
     elif data == "sh:mlib":
         await show(*await music_library_menu())
     elif data.startswith("sh:mlib:"):
@@ -9587,6 +9598,74 @@ REVIEW_TIMEOUT = 30 * 60
 MUSIC_VARIANTS = 2  # треков на настроение; Lumean берёт плату за каждый
 music_jobs: set[asyncio.Task] = set()
 music_lock = asyncio.Lock()
+
+
+@router.message(ShortsState.music_prompt, F.text, ~F.text.startswith("/"))
+async def custom_music_prompt(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    prompt = (message.text or "").strip()
+    if not 3 <= len(prompt) <= 1500:
+        await message.answer("Введи описание музыки от 3 до 1500 символов.")
+        return
+    token = str(message.message_id)
+    await state.update_data(custom_music_prompt=prompt, custom_music_token=token)
+    await state.set_state(ShortsState.music_confirm)
+    await message.answer(
+        "🎵 <b>Промпт:</b> " + escape(prompt) + "\n\nВыбери длительность — нажатие отправит один платный заказ в Lumean.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [_btn(f"{n} сек", f"sh:musicgen:{token}:{n}") for n in (10, 20, 30)],
+            [_btn("✏️ Новый промпт", "sh:musicgen"), _btn("Отмена", "sh:menu")]]))
+
+
+async def custom_music_start(message: Message, state: FSMContext, data: str) -> None:
+    parts = data.split(":")
+    if len(parts) != 4 or parts[3] not in ("10", "20", "30"):
+        return
+    async with music_lock:
+        saved = await state.get_data()
+        if (await state.get_state() != ShortsState.music_confirm.state or
+                saved.get("custom_music_token") != parts[2]):
+            await message.answer("Этот выбор устарел. Открой «Создать музыку» заново.")
+            return
+        if music_jobs:
+            await message.answer("⏳ Другой музыкальный заказ уже выполняется. Дождись его результата.")
+            return
+        if not shorts_lumean.enabled():
+            await message.answer("❌ Ключ Lumean не настроен.")
+            return
+        prompt = saved.get("custom_music_prompt")
+        if not isinstance(prompt, str) or not 3 <= len(prompt) <= 1500:
+            await state.clear()
+            await message.answer("Промпт потерян. Открой «Создать музыку» заново.")
+            return
+        seconds = int(parts[3])
+        await state.clear()
+        status = await message.answer(f"🎵 Отправляю один заказ в Lumean ({seconds} сек).")
+        task = asyncio.create_task(custom_music_job(message, status, prompt, seconds))
+        music_jobs.add(task)
+        task.add_done_callback(music_jobs.discard)
+
+
+async def custom_music_job(message: Message, status: Message, prompt: str, seconds: int) -> None:
+    work = SHORTS_DIR / "music_custom" / f"{message.chat.id}_{status.message_id}"
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [_btn("🎵 Создать ещё музыку", "sh:musicgen")], [_btn("⬅️ YouTube и видео", "sh:menu")]])
+    try:
+        paths = await shorts_lumean.make_music(prompt, work, "custom", 1, duration_seconds=seconds)
+        if not paths:
+            raise RuntimeError("Lumean не прислал аудио")
+        await message.answer_audio(
+            FSInputFile(paths[0], filename=f"kinomir360_music_{seconds}s.mp3"),
+            title=f"KinoMir360 — музыка {seconds} сек", performer="Lumean",
+            caption="✅ Инструментальный трек. Музыка в настройках роликов не изменена.",
+            reply_markup=keyboard)
+    except Exception as exc:
+        logging.exception("Custom Lumean music failed")
+        await message.answer("❌ Музыка не получилась: " + escape(_safe_err(exc)[:300]) +
+                             "\nПроверь заказ в Lumean перед повтором.", reply_markup=keyboard)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 async def music_library_menu() -> tuple[str, InlineKeyboardMarkup]:

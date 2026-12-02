@@ -318,9 +318,13 @@ async def _order_audio(session: aiohttp.ClientSession, text: str, out: Path, wai
     return await _download(session, (await _wait_files(session, order, wait))[0], out)
 
 
-async def make_music(prompt: str, out_dir: Path, name: str, variants: int = 2, wait: float = 420) -> list[Path]:
-    """Инструментальный трек по описанию (музыка Lumean, без шаблона): variants файлов по 30 с.
-    Цена — за каждый вариант, от длины не зависит."""
+async def make_music(prompt: str, out_dir: Path, name: str, variants: int = 2, wait: float = 420, *,
+                     duration_seconds: int = 30) -> list[Path]:
+    """Инструментальные треки по описанию, 10–30 секунд; цена за вариант."""
+    if not isinstance(duration_seconds, int) or not 10 <= duration_seconds <= 30:
+        raise ValueError("Lumean music duration must be 10–30 seconds")
+    if not 1 <= variants <= 4:
+        raise ValueError("Lumean music variants must be 1–4")
     out_dir.mkdir(parents=True, exist_ok=True)
     usage.record("music_tracks", variants)
     timeout = aiohttp.ClientTimeout(total=wait + 120)
@@ -329,7 +333,7 @@ async def make_music(prompt: str, out_dir: Path, name: str, variants: int = 2, w
             order = await _call(session, "POST", "/orders", json={
                 "task_type": "music", "name": f"KinoMir360 {name}",
                 "task_data": {"prompt": prompt, "n_variants": variants, "force_instrumental": True,
-                              "music_length_ms": 30000}})
+                              "music_length_ms": duration_seconds * 1000}})
             await r.settle(None, {"tracks": variants})
         files = await _wait_files(session, order, wait)
         return [await _download(session, f, out_dir / f"{name}_{i}.mp3") for i, f in enumerate(files)]
