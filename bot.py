@@ -92,6 +92,7 @@ from shorts import qc as shorts_qc
 from shorts import health as shorts_health
 from shorts import library as shorts_library
 from shorts import direct_stats
+from shorts import tg_feed
 from shorts import copycat as shorts_copycat
 from shorts import dub as shorts_dub
 from shorts import lore as shorts_lore
@@ -6028,6 +6029,13 @@ async def channel_post_follows(message: Message) -> None:
     if not message.chat.username or f"@{message.chat.username}".lower() != POST_CHANNEL.lower():
         return
     text = message.text or message.caption or ""
+    # Album counters belong to individual messages; track only the captioned item.
+    if TG_FEED_ENABLED and (not message.media_group_id or text):
+        try:
+            media = "video" if message.video or message.animation else "photo" if message.photo else "text"
+            await tg_feed.register(db(), POST_CHANNEL, message.message_id, message.date, text, media)
+        except Exception:
+            logging.exception("Telegram feed registration failed")
     if len(text) < 20:
         return
     rows = await db().fetch("SELECT user_id, word FROM follows")
@@ -8122,6 +8130,20 @@ async def direct_report_loop(bot: Bot) -> None:
         except Exception:  # noqa: BLE001
             logging.exception("Direct report loop error")
         await asyncio.sleep(300)
+
+
+@router.message(Command("tgmetrics"), F.chat.type == "private")
+async def tg_feed_manual(message: Message) -> None:
+    if not TG_FEED_ENABLED or not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    try:
+        _, mid, hour, views, reactions, forwards = (message.text or "").split()
+        number = lambda x: None if x == "-" else int(x)
+        await tg_feed.manual_sample(db(), POST_CHANNEL, int(mid), int(hour), int(views), number(reactions), number(forwards))
+    except ValueError:
+        await message.answer("Нужен зарегистрированный пост и актуальный замер в пределах 30 минут после 1/6/24/48 ч. Формат: /tgmetrics ID 24 500 20 3 (неизвестные реакции/пересылки: -).")
+        return
+    await message.answer("✅ Ручной замер сохранён.")
 
 
 @router.message(Command("direct"))
@@ -11472,6 +11494,7 @@ async def custom_buttons(callback: CallbackQuery, state: FSMContext) -> None:
 
 # ---------------------------------------------------------------- посты для Telegram-канала
 
+TG_FEED_ENABLED = os.getenv("TG_FEED_ENABLED", "0") == "1"
 POST_CHANNEL = os.getenv("POST_CHANNEL", "@KinoMir360")  # свой канал: из него новости не берём, в него публикуем
 POSTS_EVERY = 30 * 60
 POSTS_NIGHT = range(0, 8)  # часы по времени автора (POST_TZ): ночью авто-посты не присылаем
@@ -11664,6 +11687,8 @@ def post_keyboard(first: int, more: str = "", yt: bool = False) -> InlineKeyboar
     if yt:  # шортс: YouTube — первой кнопкой, а публикация в канал подписана явно, чтобы не перепутать
         rows[0] = [_btn(f"✈️ Только в Telegram-канал {POST_CHANNEL}", f"pt:p:{first}")]
         rows.insert(0, [_btn("▶️ Загрузить на YouTube", f"yt:{first}")])
+    if TG_FEED_ENABLED:
+        rows.append([_btn("🔎 Редакционная проверка", f"pt:feedcheck:{first}")])
     if more:
         rows.append([_btn("🔄 Ещё такой же", more), _btn("📝 Другие посты", "pt:menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -11824,10 +11849,16 @@ async def _publish_post(bot: Bot, chat_id: int, first: int) -> None:
     meta = await _post_meta(chat_id, first)
     button = meta.get("button")
     if button and len(meta["ids"]) == 1:  # пост со ссылкой-кнопкой (бот, буст): копируем вместе с кнопкой
-        await bot.copy_message(POST_CHANNEL, chat_id, meta["ids"][0], reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text=button["text"], url=button["url"])]]))
+        sent = [await bot.copy_message(POST_CHANNEL, chat_id, meta["ids"][0], reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text=button["text"], url=button["url"])]]))]
     else:
-        await bot.copy_messages(POST_CHANNEL, chat_id, meta["ids"])
+        sent = await bot.copy_messages(POST_CHANNEL, chat_id, meta["ids"])
+    if TG_FEED_ENABLED and len(sent) == 1:
+        try:
+            await tg_feed.register(db(), POST_CHANNEL, sent[0].message_id, datetime.now(timezone.utc))
+        except Exception:
+            # Analytics must never trigger a retry of an already delivered post.
+            logging.exception("Delivered post; feed analytics registration failed")
     try:
         await _publish_post_poll(bot, meta)
     except Exception:
@@ -12356,6 +12387,8 @@ def posts_menu() -> InlineKeyboardMarkup:
     rows.append([_btn(POST_SECTIONS["promo"][0] + " ▸", "pt:sec:promo")])
     rows.append([_btn("🗓 Автоплан постов", "pt:plan"), _btn("🔔 Авто-новости 30 мин", "pt:auto")])
     rows.append([_btn("🎬 Трейлеры студий с YouTube (уведомления)", "ytr:list")])
+    if TG_FEED_ENABLED:
+        rows.append([_btn("📊 Аналитика ленты", "pt:feedstats")])
     rows.append([_btn("⬅️ В админку", "admin:home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -14399,6 +14432,11 @@ async def posts_auto_loop(bot: Bot) -> None:
         await asyncio.sleep(60)
         try:
             await publish_due(bot)
+            if TG_FEED_ENABLED:
+                try:
+                    await tg_feed.sample_subscribers(db(), bot, POST_CHANNEL)
+                except Exception:
+                    logging.exception("Telegram feed sample failed")
             now = datetime.now(POST_TZ)  # автоплан и «ночь без авто-постов» — по времени автора (Екатеринбург)
             await run_posts_plan(bot, now)
             if (await shorts_setting("posts_auto") == "on" and time.monotonic() - last >= POSTS_EVERY
@@ -14820,6 +14858,18 @@ async def post_buttons(callback: CallbackQuery, state: FSMContext) -> None:
     message, action = callback.message, (callback.data or "")[3:]
     chat_id = message.chat.id
     kind, _, arg = action.partition(":")
+    if TG_FEED_ENABLED and action == "feedstats":
+        await callback.answer()
+        await message.answer(escape(await tg_feed.report(db(), POST_CHANNEL)))
+        return
+    if TG_FEED_ENABLED and kind == "feedcheck" and arg.isdigit():
+        await callback.answer()
+        meta = await _post_meta(chat_id, int(arg))
+        body, media = await _post_parts(message.bot, chat_id, meta["ids"])
+        media_type = "video" if any(m["type"] in ("video", "animation") for m in media) else "photo" if media else "text"
+        text = tg_feed.review(body, await tg_feed.history(db(), POST_CHANNEL), media_type)
+        await message.answer(escape(text))
+        return
     if action == "manual":
         await callback.answer()
         await state.clear()
