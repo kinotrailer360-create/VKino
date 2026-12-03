@@ -142,7 +142,7 @@ async def manual_sample(pool, channel: str, mid: int, hour: int, views: int,
 
 async def report(pool, channel: str) -> str:
     rows = await pool.fetch("""
-        SELECT p.category,s.views,s.subscribers,s.reactions,s.forwards
+        SELECT p.category,s.views,s.subscribers,s.reactions,s.forwards,s.mtproto_at,s.manual_at
         FROM tg_feed_posts p LEFT JOIN tg_feed_samples s
         ON p.channel=s.channel AND p.message_id=s.message_id AND s.hour=24
         WHERE p.channel=$1 AND p.published_at BETWEEN NOW()-INTERVAL '14 days'
@@ -151,7 +151,7 @@ async def report(pool, channel: str) -> str:
     for row in rows:
         groups[row["category"]].append(row)
     lines = ["📊 Лента Telegram — последние 14 дней", "Сравнение на отметке 24 часа.",
-             "Просмотры и реакции: ручной ввод. Источник просмотров не определён."]
+             "Просмотры и реакции: MTProto или ручной ввод. Источник трафика не определён."]
     for cat, records in sorted(groups.items()):
         valid = [r for r in records if r["views"] is not None]
         med = f"{median(r['views'] for r in valid):.0f}" if valid else "—"
@@ -160,7 +160,9 @@ async def report(pool, channel: str) -> str:
         rx = [1000*r["reactions"]/r["views"] for r in valid if r["views"] and r["reactions"] is not None]
         fw = [1000*r["forwards"]/r["views"] for r in valid if r["views"] and r["forwards"] is not None]
         fmt = lambda x: f"{median(x):.1f}" if x else "—"
-        lines.append(f"{LABELS.get(cat,cat)}: замеры {len(valid)}/{len(records)}, медиана просмотров {med}, "
+        auto = sum(r.get("mtproto_at") is not None and r.get("manual_at") is None for r in valid)
+        manual = sum(r.get("manual_at") is not None for r in valid)
+        lines.append(f"{LABELS.get(cat,cat)}: замеры {len(valid)}/{len(records)} (авто {auto}, ручные {manual}), медиана просмотров {med}, "
                      f"просм./подписчики {rate}, реакции/1000 {fmt(rx)}, пересылки/1000 {fmt(fw)}.")
     if not rows:
         lines.append("Пока нет постов, достигших 24 часов.")
