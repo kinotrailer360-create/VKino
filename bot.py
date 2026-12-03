@@ -12797,7 +12797,6 @@ async def make_actor_post(bot: Bot, chat_id: int, query: str) -> None:
     works = actor_works(info)
     if not works:
         raise RuntimeError(f"у «{name}» на TMDB не нашлось известных фильмов и сериалов")
-    who = {"name": name, "en": str(info.get("original_name") or "") if not shorts_daily._latin(name_q) else name_q}
     items = []
     for w in works:
         title = str(w.get("name") or w.get("original_name") if w["tv"] else w.get("title") or w.get("original_title") or "")
