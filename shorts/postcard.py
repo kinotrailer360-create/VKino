@@ -29,14 +29,67 @@ def _wrap(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont, ma
     return out
 
 
-def _title_font(draw: ImageDraw.ImageDraw, title: str) -> tuple[ImageFont.FreeTypeFont, list[str]]:
-    for size in range(124, 60, -6):
-        font = _font("Oswald.ttf", size, "Bold")
-        rows = _wrap(draw, title, font, W - 120, 2)
-        if all(draw.textlength(r, font=font) <= W - 120 for r in rows) and "…" not in rows[-1]:
+# Essential text stays in the central area of cropped Telegram album tiles.
+SAFE_W = 640
+SAFE_X = (W - SAFE_W) // 2
+
+
+def _measure(draw, text, font, stroke=0):
+    left, _, right, _ = draw.textbbox((0, 0), text, font=font, stroke_width=stroke)
+    return right - left
+
+
+def _full_rows(draw, text, font, max_w, stroke=0, split_long=False):
+    rows = []
+    for word in text.split():
+        if rows and _measure(draw, rows[-1] + " " + word, font, stroke) <= max_w:
+            rows[-1] += " " + word
+            continue
+        if _measure(draw, word, font, stroke) > max_w:
+            if not split_long:
+                return None
+            while _measure(draw, word, font, stroke) > max_w:
+                cut = len(word) - 1
+                while cut > 1 and _measure(draw, word[:cut], font, stroke) > max_w:
+                    cut -= 1
+                rows.append(word[:cut])
+                word = word[cut:]
+        if word:
+            rows.append(word)
+    return rows
+
+
+def _fit_rows(draw, text, family, variation, max_size, min_size, max_w, max_rows, stroke=0):
+    text = " ".join(str(text or "").split())
+    for size in range(max_size, min_size - 1, -2):
+        font = _font(family, size, variation)
+        rows = _full_rows(draw, text, font, max_w, stroke)
+        if rows is not None and len(rows) <= max_rows:
             return font, rows
-    font = _font("Oswald.ttf", 60, "Bold")
-    return font, _wrap(draw, title, font, W - 120, 2)
+    font = _font(family, min_size, variation)
+    rows = _full_rows(draw, text, font, max_w, stroke, split_long=True) or []
+    if len(rows) > max_rows:
+        rows = rows[:max_rows]
+        last = rows[-1]
+        while last and _measure(draw, last + "…", font, stroke) > max_w:
+            last = last[:-1]
+        rows[-1] = last.rstrip() + "…"
+    return font, rows
+
+
+def _title_font(draw, title):
+    return _fit_rows(draw, title, "Oswald.ttf", "Bold", 96, 24, SAFE_W - 16, 3, 2)
+
+
+def _card_text(draw, title, meta, extra, episode):
+    font, rows = _title_font(draw, title.upper())
+    meta_font, meta_rows = _fit_rows(draw, meta, "Montserrat.ttf", "SemiBold", 34, 20, SAFE_W - 16, 2)
+    extra_font, extra_rows = _fit_rows(draw, extra, "Montserrat.ttf", "Medium", 30, 18, SAFE_W - 16, 2)
+    ep_font, ep_rows = _fit_rows(draw, str(episode or "").upper(), "Oswald.ttf", "Bold", 52, 24, SAFE_W - 16, 2, 2)
+    blocks = [(ep_font, ep_rows, ACCENT, 2), (font, rows, "white", 2),
+              (meta_font, meta_rows, ACCENT, 0), (extra_font, extra_rows, (235, 235, 235), 0)]
+    height = sum(round(f.size * 1.24) * len(rr) for f, rr, _, _ in blocks) + 52
+    return blocks, H - 155 - height
 
 
 def make_post_card(img: Image.Image, title: str, place: int = 0, total: int = 0, rating: float | None = None,
@@ -47,12 +100,14 @@ def make_post_card(img: Image.Image, title: str, place: int = 0, total: int = 0,
     """Карточка фильма для подборки; без данных (фильм не с Кинопоиска) — только название и знак канала.
     pill — своя плашка вместо рейтинга (например («🎂», «51»)); meta и extra — свои строки вместо
     «год · жанр» и «В ролях: …» (например «Роль: Нео»)."""
-    if portrait:  # портрет: фото сверху, надписи ниже лица — на размытом продолжении фото
-        probe = ImageDraw.Draw(Image.new("RGB", (W, H)))
-        n_rows = len(_title_font(probe, title.upper())[1])
-        text_top = H - 250 - round(_title_font(probe, title.upper())[0].size * 1.12) * n_rows \
-            - (50 if extra or actors else 0) - (50 if meta or meta is None else 0)
-        ph = max(600, text_top + 40)
+    if meta is None:
+        meta = " · ".join(x for x in [str(year or ""), ", ".join((genres or [])[:2])] if x)
+    if extra is None and actors:
+        extra = "В ролях: " + ", ".join(actors[:3])
+    probe = ImageDraw.Draw(Image.new("RGB", (W, H)))
+    blocks, text_top = _card_text(probe, title, meta, extra, episode)
+    if portrait:
+        ph = max(420, text_top + 36)
         card = _cover(img.convert("RGB"), W, H, 0.3).filter(ImageFilter.GaussianBlur(40)).convert("RGBA")
         card.alpha_composite(Image.new("RGBA", (W, H), INK + (150,)))
         # портрет целиком по высоте (лицо не увеличиваем до подбородка под текстом), по бокам — размытый фон
@@ -77,58 +132,37 @@ def make_post_card(img: Image.Image, title: str, place: int = 0, total: int = 0,
     # знак канала по центру — едва заметный, чтобы картинку не выдали за свою
     _center_mark(card, 150, 28, H // 2 - 120)
 
-    # рейтинг — плашка цвета канала
+    # Keep badges and numbering inside the same safe region.
     if rating or pill:
-        label_font, value_font = _font("Montserrat.ttf", 30, "Bold"), _font("Oswald.ttf", 64, "Bold")
         label, value = pill or ((rating_label or "★").upper(), f"{rating:.1f}")
-        lw, vw = draw.textlength(label, font=label_font), draw.textlength(value, font=value_font)
-        box = (48, 48, 48 + 36 + lw + (18 + vw if value else 0) + 36, 48 + 100)
-        draw.rounded_rectangle(box, radius=50, fill=ACCENT)
-        draw.text((box[0] + 36, 98), label, font=label_font, fill=INK, anchor="lm")
-        draw.text((box[0] + 36 + lw + 18, 96), value, font=value_font, fill=INK, anchor="lm")
-    # место в подборке
+        available = SAFE_W - (154 if place and total else 0)
+        value_font = _font("Oswald.ttf", 52, "Bold")
+        vw = _measure(draw, value, value_font) if value else 0
+        label_font, label_rows = _fit_rows(draw, label, "Montserrat.ttf", "Bold", 28, 16,
+                                           max(80, available - 48 - vw - (12 if value else 0)), 1)
+        label = label_rows[0] if label_rows else ""
+        lw = _measure(draw, label, label_font)
+        width = 48 + lw + (12 + vw if value else 0)
+        box = (SAFE_X, 68, SAFE_X + width, 148)
+        draw.rounded_rectangle(box, radius=40, fill=ACCENT)
+        draw.text((SAFE_X + 24, 108), label, font=label_font, fill=INK, anchor="lm")
+        if value:
+            draw.text((SAFE_X + 24 + lw + 12, 108), value, font=value_font, fill=INK, anchor="lm")
     if place and total:
-        num_font, small = _font("Oswald.ttf", 120, "Bold"), _font("Oswald.ttf", 56, "Bold")
-        tail = f"/{total}"
-        tw = draw.textlength(tail, font=small)
-        draw.text((W - 52 - tw, 150), str(place), font=num_font, fill="white", anchor="rs",
-                  stroke_width=2, stroke_fill=(0, 0, 0))
-        draw.text((W - 52, 150), tail, font=small, fill=ACCENT, anchor="rs")
+        font, rr = _fit_rows(draw, f"{place}/{total}", "Oswald.ttf", "Bold", 52, 26, 142, 1, 2)
+        draw.text((W - SAFE_X, 108), rr[0], font=font, fill="white", anchor="rm",
+                  stroke_width=2, stroke_fill=INK)
 
-    # низ: название, акцентная черта, год и жанр, актёры, плашка канала
-    font, rows = _title_font(draw, title.upper())
-    line_h = round(font.size * 1.12)
-    y = H - 250 - line_h * len(rows)
-    if meta is None:
-        meta = " · ".join(x for x in [str(year or ""), ", ".join((genres or [])[:2])] if x)
-    if extra is None and actors:
-        extra = "В ролях: " + ", ".join(actors[:3])
-    if extra:
-        y -= 50
-    if meta:
-        y -= 50
-    if episode:  # свежий сезон/серия сериала — крупно над названием
-        ep_font = _font("Oswald.ttf", 60, "Bold")
-        y -= 80
-        draw.text((W // 2, y), episode.upper(), font=ep_font, fill=ACCENT, anchor="mt", stroke_width=3,
-                  stroke_fill=(0, 0, 0))
-        y += 80
-    for row in rows:
-        draw.text((W // 2, y), row, font=font, fill="white", anchor="mt", stroke_width=2, stroke_fill=(0, 0, 0))
-        y += line_h
-    y += 18
-    draw.rounded_rectangle((W // 2 - 70, y, W // 2 + 70, y + 8), radius=4, fill=ACCENT)
-    y += 34
-    if meta:
-        draw.text((W // 2, y), meta, font=_font("Montserrat.ttf", 34, "SemiBold"), fill=ACCENT, anchor="mt")
-        y += 50
-    if extra:
-        text_font = _font("Montserrat.ttf", 32, "Medium")
-        while draw.textlength(extra, font=text_font) > W - 100 and "," in extra:
-            extra = extra.rsplit(",", 1)[0]
-        while draw.textlength(extra, font=text_font) > W - 100:
-            extra = extra[:-2].rstrip() + "…"
-        draw.text((W // 2, y), extra, font=text_font, fill=(235, 235, 235), anchor="mt")
+    y = text_top
+    for i, (font, rows, color, stroke) in enumerate(blocks):
+        for row in rows:
+            draw.text((W // 2, y), row, font=font, fill=color, anchor="mt",
+                      stroke_width=stroke, stroke_fill=INK)
+            y += round(font.size * 1.24)
+        if i == 1:
+            y += 14
+            draw.rounded_rectangle((W // 2 - 60, y, W // 2 + 60, y + 7), radius=3, fill=ACCENT)
+            y += 38
 
     _brand_pill(card, H - 118)
     return card.convert("RGB")

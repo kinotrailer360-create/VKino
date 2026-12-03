@@ -12638,6 +12638,53 @@ async def _image(url: str | None, work: Path, prefix: str) -> Image.Image | None
         return None
 
 
+def _credit_post_role(credit: dict[str, Any]) -> str:
+    """Role from this person's own TMDB credit; never infer or AI-rewrite it."""
+    if credit.get("job"):
+        return ""
+    role = " ".join(str(credit.get("character") or "").split())
+    return role if role and len(role) <= 120 else ""
+
+
+def _credit_post_text(header: str, intro: str, items: list[dict[str, Any]], footer: str) -> str:
+    rows = [f"🎬 «{i['title']}» ({i['year']})" + (" — сериал" if i.get("tv") else "")
+            + (f" — {i['role']}" if i.get("role") else "") for i in items]
+    return "\n\n".join(part for part in (header, intro, "\n".join(rows), footer) if part)
+
+
+async def _credit_post_cards(items: list[dict[str, Any]], work: Path, header: str, intro: str, footer: str):
+    """Use one film record for caption, poster, role and poll; never substitute an unrelated picture."""
+    loaded = []
+    seen = set()
+    for k, item in enumerate(items):
+        poster = item.get("poster")
+        if not isinstance(poster, str) or not re.fullmatch(r"/[A-Za-z0-9_.-]+", poster) or poster in seen:
+            continue
+        img = await _image(f"{shorts_daily.tmdb.IMG}w780{poster}", work, f"credit{k}_")
+        if img:
+            loaded.append((item, img))
+            seen.add(poster)
+    candidates = [i for i, _ in loaded] if loaded else items
+    selected = []
+    for item in candidates:
+        # Reserve space for the channel signature and rubric; Telegram counts UTF-16.
+        if len(_credit_post_text(header, intro, selected + [item], footer).encode("utf-16-le")) // 2 > 850:
+            break
+        selected.append(item)
+    cards = []
+    for k, (item, img) in enumerate(loaded[:len(selected)], 1):
+        rating = item["rating"] if item["rating"] >= shorts_daily.MIN_RATING else None
+        role = f"Роль: {item['role']}" if item.get("role") else None
+        if item.get("tv"):
+            role = "Сериал" + (f" · {item['role']}" if item.get("role") else "")
+        card = await asyncio.to_thread(shorts_postcard.make_post_card, img, item["title"], k, len(selected),
+                                       rating, "TMDB", item["year"], None, None, extra=role)
+        path = work / f"credit_card{k}.jpg"
+        card.save(path, quality=92)
+        cards.append(path)
+    return selected, cards, _credit_post_text(header, intro, selected, footer)
+
+
 async def make_birthday_post(bot: Bot, chat_id: int, chosen: dict[str, Any] | None = None) -> None:
     """День рождения звезды кино: пара фраз о человеке, его лучшие фильмы с ролями и лёгкое поздравление.
     Альбом: портрет «С днём рождения» и карточки фильмов; в канале — опрос «Какой фильм любимый?».
@@ -12656,59 +12703,32 @@ async def make_birthday_post(bot: Bot, chat_id: int, chosen: dict[str, Any] | No
     age = today.year - date.fromisoformat(who["born"]).year
     years = shorts_daily._years(age)
     director = info.get("known_for_department") == "Directing"
-    films = []
-    for f in top:
-        role = await shorts_daily._kp_role(kp._get, f, who) if f.get("job") != "Director" else ""
-        if not role and not shorts_daily._latin(str(f.get("character") or "")):
-            role = str(f.get("character") or "").strip()
-        films.append({"title": str(f.get("title") or f.get("original_title") or ""),
-                      "year": str(f.get("release_date") or "")[:4], "rating": float(f.get("vote_average") or 0),
-                      "role": role, "poster": f.get("poster_path") or f.get("backdrop_path")})
+    films = [{"title": str(f.get("title") or f.get("original_title") or ""),
+              "year": str(f.get("release_date") or "")[:4], "rating": float(f.get("vote_average") or 0),
+              "role": _credit_post_role(f), "poster": f.get("poster_path"), "tmdb_id": f.get("id")}
+             for f in top if f.get("title") or f.get("original_title")]
     who_is = "режиссёр" if director else "актриса" if female else "актёр"
-    fame = shorts_daily.tmdb.known_for(info, 4)
-    material = (f"{name}" + (f" ({who['en']})" if who["en"] else "") + f", {who_is}, сегодня {age} {years}.\n"
-                + (f"Чем известен зрителям прежде всего (фильмы и сериалы): {', '.join(fame)}\n" if fame else "")
-                + "Лучшие фильмы:\n" + "\n".join(
-                    f"— «{f['title']}» ({f['year']})" + (f", роль: {f['role']}" if f["role"] else "")
-                    for f in films)
-                + "\n\nБиография:\n" + str(info.get("biography") or "—")[:2500])
-    task = (f"Сегодня день рождения: {name}, {age} {years}. Напиши пост-поздравление: заголовок «🎂 С ДНЁМ "
-            f"РОЖДЕНИЯ, …!» с возрастом; 2–3 предложения о том, чем {'она известна' if female else 'он известен'} "
-            "и какой ролью или фильмом запомнились зрителям; затем лучшие фильмы из материала строками «1️⃣ "
-            "«Название» (год) — роль»; лёгкое тёплое поздравление с эмодзи и строка реакций, чтобы подписчики "
-            "поздравили (например «🎉 — поздравляю! ❤️ — обожаю эти фильмы»).")
-    post = await shorts_ai.write_styled_post(GEMINI_API_KEY, task, material) or "\n".join(
-        [f"🎂 С ДНЁМ РОЖДЕНИЯ, {name.upper()}!", "", f"Сегодня {'ей' if female else 'ему'} {age} {years} 🎉", "",
-         "Лучшие фильмы:"]
-        + [f"{n} «{f['title']}» ({f['year']})" + (f" — {f['role']}" if f["role"] else "")
-           for n, f in zip(["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣"], films)]
-        + ["", "🎉 — поздравляю! ❤️ — обожаю эти фильмы", "", "#ДеньРождения #Кино #KinoMir360"])
+    header = f"🎂 {name.upper()} — {age} {years}!"
+    intro = f"Сегодня день рождения отмечает {who_is} {name}. Вспоминаем известные работы:"
+    footer = "Желаем здоровья и новых творческих успехов! 🌟\n\n❤️ — поздравляю!\n🔥 — обожаю эти фильмы\n📤 Перешли другу-киноману\n\n#ДеньРождения #Кино #KinoMir360"
     hist["people"] = (hist["people"] + [str(shorts_daily.person_uid(who["imdb"]))])[-100:]
     await save_posts_history(hist)
     work = SHORTS_DIR / f"bday_{time.time_ns()}"
     work.mkdir(parents=True, exist_ok=True)
     try:
         cards: list[Path] = []
-        known = ", ".join(f"«{t}»" for t in (shorts_daily.tmdb.known_for(info, 2) or [f["title"] for f in films[:2]]))
+        films, film_cards, post = await _credit_post_cards(films, work, header, intro, footer)
+        known = ", ".join(f"«{f['title']}»" for f in films[:2])
         for url in shorts_daily.tmdb.profile_urls(info)[:2]:
             photo = await _image(url, work, "face")
             if photo:
                 card = await asyncio.to_thread(
                     shorts_postcard.make_post_card, photo, name, pill=("С ДНЁМ РОЖДЕНИЯ", ""), portrait=True,
-                    meta=f"Сегодня {age} {years}", extra=f"{'Известна' if female else 'Известен'} по: {known}")
+                    meta=f"Сегодня {age} {years}", extra=f"{'Известна' if female else 'Известен'} по: {known}" if known else None)
                 cards.append(work / "face.jpg")
                 card.save(cards[-1], quality=92)
                 break
-        for k, f in enumerate(films, 1):
-            img = await _image(f"{shorts_daily.tmdb.IMG}w780{f['poster']}" if f["poster"] else None, work, f"f{k}_")
-            if not img:
-                continue
-            rating = f["rating"] if f["rating"] >= shorts_daily.MIN_RATING else None
-            card = await asyncio.to_thread(shorts_postcard.make_post_card, img, f["title"], k, len(films), rating,
-                                           "TMDB", f["year"], None, None,
-                                           extra=f"Роль: {f['role']}" if f["role"] else None)
-            cards.append(work / f"film{k}.jpg")
-            card.save(cards[-1], quality=92)
+        cards.extend(film_cards)
         ids, kind = await _send_album(bot, chat_id, cards, post, "#деньрождения")
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -12782,40 +12802,20 @@ async def make_actor_post(bot: Bot, chat_id: int, query: str) -> None:
     for w in works:
         title = str(w.get("name") or w.get("original_name") if w["tv"] else w.get("title") or w.get("original_title") or "")
         when = str((w.get("first_air_date") if w["tv"] else w.get("release_date")) or "")[:4]
-        role = await shorts_daily._kp_role(kp._get, {"title": title, "release_date": when}, who)
-        if not role and not shorts_daily._latin(str(w.get("character") or "")):
-            role = str(w.get("character") or "").strip()
         items.append({"title": title, "year": when, "tv": w["tv"], "rating": float(w.get("vote_average") or 0),
-                      "role": role, "poster": w.get("poster_path") or w.get("backdrop_path"),
+                      "role": _credit_post_role(w), "poster": w.get("poster_path"), "tmdb_id": w.get("id"),
                       "episodes": int(w.get("episode_count") or 0)})
+    items = [i for i in items if i["title"]]
     life = f"{born}–{died}" if born and died else (born and f"род. {born}") or ""
-    material = (f"{name} ({who['en'] or '—'}), {'актриса' if female else 'актёр'}" + (f", {life}" if life else "")
-                + ".\nФильмы и сериалы:\n" + "\n".join(
-                    f"— {'сериал' if i['tv'] else 'фильм'} «{i['title']}» ({i['year']})"
-                    + (f", роль: {i['role']}" if i["role"] else "") for i in items)
-                + "\n\nБиография:\n" + str(info.get("biography") or "—")[:2500])
-    if memorial:
-        task = (f"Напиши пост памяти: {name} ({life}). Заголовок «🕯 СВЕТЛАЯ ПАМЯТЬ: {name.upper()}»; 2–3 сдержанных "
-                f"предложения о том, чем {'она запомнилась' if female else 'он запомнился'} зрителям; затем лучшие роли "
-                "из материала строками «🎬 «Название» (год) — роль» (у сериалов пометь «сериал»); в конце — "
-                "«Какая роль запомнилась вам больше всего?» и хэштеги. Без шуток и восклицаний, факты — только "
-                "из материала.")
-    else:
-        task = (f"Напиши пост-подборку «Фильмы и сериалы с {name}»: заголовок с эмодзи 🎭; 1–2 предложения, чем "
-                f"{'она интересна' if female else 'он интересен'}; затем фильмы и сериалы из материала строками "
-                "«1️⃣ «Название» (год) — роль» (у сериалов пометь «сериал»); в конце вопрос подписчикам и хэштеги. "
-                "Факты — только из материала.")
-    num = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣"]
-    post = await shorts_ai.write_styled_post(GEMINI_API_KEY, task, material) or "\n".join(
-        [f"🕯 СВЕТЛАЯ ПАМЯТЬ: {name.upper()}" if memorial else f"🎭 ФИЛЬМЫ И СЕРИАЛЫ С {name.upper()}", ""]
-        + [f"{'🎬' if memorial else num[k]} «{i['title']}» ({i['year']})" + (" — сериал" if i["tv"] else "")
-           + (f" — {i['role']}" if i["role"] else "") for k, i in enumerate(items)]
-        + ["", "Какая роль запомнилась вам больше всего?" if memorial else "Что из этого вы смотрели? 👇", "",
-           "#Кино #KinoMir360"])
+    header = f"🕯 СВЕТЛАЯ ПАМЯТЬ: {name.upper()}" if memorial else f"🎭 ФИЛЬМЫ И СЕРИАЛЫ: {name.upper()}"
+    intro = (f"{name}" + (f" ({life})" if life else "") + ". Вспоминаем известные работы:")
+    footer = ("Какая роль запомнилась вам больше всего? 🕯" if memorial else
+              "Что из этого вы смотрели? 👇\n\n❤️ — люблю эти фильмы\n📤 Перешли другу-киноману") + "\n\n#Кино #KinoMir360"
     work = SHORTS_DIR / f"actor_{time.time_ns()}"
     work.mkdir(parents=True, exist_ok=True)
     try:
         cards: list[Path] = []
+        items, film_cards, post = await _credit_post_cards(items, work, header, intro, footer)
         known = ", ".join(f"«{i['title']}»" for i in items[:2])
         for url in shorts_daily.tmdb.profile_urls(info)[:2]:
             photo = await _image(url, work, "face")
@@ -12823,24 +12823,13 @@ async def make_actor_post(bot: Bot, chat_id: int, query: str) -> None:
                 if memorial:
                     photo = ImageOps.grayscale(photo).convert("RGB")
                 card = await asyncio.to_thread(
-                    shorts_postcard.make_post_card, photo, name,
+                    shorts_postcard.make_post_card, photo, name, portrait=True,
                     pill=("СВЕТЛАЯ ПАМЯТЬ", "") if memorial else ("ФИЛЬМЫ И СЕРИАЛЫ", ""),
-                    meta=life or None, extra=f"{'Известна' if female else 'Известен'} по: {known}")
+                    meta=life or None, extra=f"{'Известна' if female else 'Известен'} по: {known}" if known else None)
                 cards.append(work / "face.jpg")
                 card.save(cards[-1], quality=92)
                 break
-        for k, i in enumerate(items, 1):
-            img = await _image(f"{shorts_daily.tmdb.IMG}w780{i['poster']}" if i["poster"] else None, work, f"w{k}_")
-            if not img:
-                continue
-            rating = i["rating"] if i["rating"] >= shorts_daily.MIN_RATING else None
-            role = f"Роль: {i['role']}" if i["role"] else None
-            if i["tv"]:
-                role = "Сериал" + (f" · {i['role']}" if i["role"] else "")
-            card = await asyncio.to_thread(shorts_postcard.make_post_card, img, i["title"], k, len(items), rating,
-                                           "TMDB", i["year"], None, None, extra=role)
-            cards.append(work / f"work{k}.jpg")
-            card.save(cards[-1], quality=92)
+        cards.extend(film_cards)
         ids, kind = await _send_album(bot, chat_id, cards[:10], post, "#сактёром")
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -12945,10 +12934,7 @@ async def make_birthdays_post(bot: Bot, chat_id: int, people: list[dict[str, Any
         rows.append(f"{who['name']} ({who['en'] or '—'}), {age} {shorts_daily._years(age)}"
                     + (f"; известен по: {', '.join(titles)}" if titles else ""))
         cards_data.append((who, info, age, titles))
-    task = ("Сегодня дни рождения у нескольких звёзд кино. Напиши пост: заголовок «🎂 СЕГОДНЯ ДНИ РОЖДЕНИЯ "
-            "ОТМЕЧАЮТ»; для каждого — строка с эмодзи: имя, сколько лет и 2–3 главных фильма в «ёлочках»; тёплое "
-            "поздравление одной фразой и строка реакций. Только факты из материала.")
-    post = await shorts_ai.write_styled_post(GEMINI_API_KEY, task, "\n".join(rows)) or "\n".join(
+    post = "\n".join(
         ["🎂 СЕГОДНЯ ДНИ РОЖДЕНИЯ ОТМЕЧАЮТ", ""] + [f"🎉 {r}" for r in rows]
         + ["", "Поздравляем! 🥳 Кого из них любите больше всего?", "", "#ДеньРождения #Кино #KinoMir360"])
     work = SHORTS_DIR / f"bdays_{time.time_ns()}"
