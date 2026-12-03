@@ -160,8 +160,8 @@ async def preview(url: str) -> bytes:
         return await resp.read()
 
 
-def _config(service: str, voice: str) -> dict[str, Any]:
-    if service == "elevenlabs" and voice == VOICE_ID and _restored_config:
+def _config(service: str, voice: str, *, include_restored: bool = True) -> dict[str, Any]:
+    if include_restored and service == "elevenlabs" and voice == VOICE_ID and _restored_config:
         return _restored_config
     if service == "cartesia":
         speed = min(max(SPEED, 0.6), 1.5)
