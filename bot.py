@@ -9214,7 +9214,7 @@ async def voice_config_menu() -> tuple[str, InlineKeyboardMarkup]:
     tag = shorts_voice_presets.tag(voice)
     model = shorts_voice_presets.model(current)
     prefix = f"sh:vc:{tag}:"
-    variants = [("v2", "V2 · проверенный"), ("v4", "V4 · выразительный")]
+    variants = [("v2", "V2"), ("v4", "V4")]
     keyboard = [[_btn(("✅ " if model == key else "") + label, f"{prefix}pick:{key}")
                  for key, label in variants]]
     label = model.upper() if model else "другая модель ElevenLabs"
@@ -9222,13 +9222,18 @@ async def voice_config_menu() -> tuple[str, InlineKeyboardMarkup]:
                f"Голос: <b>{escape(name)}</b>\nАктивная модель: <b>{label}</b>\n\n"
                "V2 и V4 сохраняются отдельно для этого голоса. Изменения действуют с новой озвучки.")
     if model:
+        summary = []
         for field, value in shorts_voice_presets.values(current).items():
             numeric = f"{value:.2f}".replace(".", ",")
+            field_label = VOICE_FIELD_LABELS[field]
+            summary.append(f"{field_label}: <b>{numeric}</b>")
+            button_label = "Стаб." if field == "stability" else field_label
             keyboard.append([
                 _btn("−", f"{prefix}{field}:{model}-"),
-                _btn(f"{VOICE_FIELD_LABELS[field]} {numeric}", "sh:vcinfo"),
+                _btn(f"{button_label} {numeric}", "sh:vcinfo"),
                 _btn("+", f"{prefix}{field}:{model}+"),
             ])
+        content += "\n\n" + "\n".join(summary)
         keyboard.append([_btn("↩️ Вернуть исходные настройки", f"{prefix}reset:{model}")])
     keyboard.append(back)
     return content, InlineKeyboardMarkup(inline_keyboard=keyboard)
