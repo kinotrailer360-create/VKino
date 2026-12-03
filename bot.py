@@ -82,6 +82,7 @@ from shorts import teaser as shorts_teaser
 from shorts import rt as shorts_rt
 from shorts import weekly as shorts_weekly
 from shorts import lumean as shorts_lumean
+from shorts import voice_presets as shorts_voice_presets
 from shorts import music as shorts_music
 from shorts import pronounce as shorts_pronounce
 from shorts.clips import download_clip as shorts_download_clip
@@ -9176,6 +9177,96 @@ async def find_saved_clone() -> str | None:
     return clone
 
 
+VOICE_CONFIG_KEYS = ("lumean_service", "lumean_voice", "lumean_voice_name", "lumean_voice_config")
+VOICE_FIELD_LABELS = {"stability": "Стабильность", "style": "Стиль", "speed": "Скорость"}
+
+
+def _voice_json(raw: str | None) -> dict:
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _voice_config_context(rows) -> tuple[str, str, dict] | None:
+    settings = {row["key"]: row["value"] for row in rows}
+    voice = settings.get("lumean_voice")
+    if settings.get("lumean_service") != "elevenlabs" or not voice:
+        return None
+    current = _voice_json(settings.get("lumean_voice_config"))
+    tts = current.get("tts_settings")
+    if not isinstance(tts, dict) or tts.get("voice_id") != voice:
+        current = shorts_lumean._config("elevenlabs", voice, include_restored=False)
+    return voice, settings.get("lumean_voice_name") or "ElevenLabs", current
+
+
+async def voice_config_menu() -> tuple[str, InlineKeyboardMarkup]:
+    rows = await db().fetch("SELECT key, value FROM shorts_settings WHERE key = ANY($1::text[])",
+                            list(VOICE_CONFIG_KEYS))
+    context = _voice_config_context(rows)
+    back = [_btn("⬅️ К выбору голоса", "sh:clone")]
+    if not context:
+        return ("Сначала выбери конкретный голос ElevenLabs. Для Fish Audio эти настройки не меняются.",
+                InlineKeyboardMarkup(inline_keyboard=[back]))
+
+    voice, name, current = context
+    tag = shorts_voice_presets.tag(voice)
+    model = shorts_voice_presets.model(current)
+    prefix = f"sh:vc:{tag}:"
+    variants = [("v2", "V2 · проверенный"), ("v4", "V4 · выразительный")]
+    keyboard = [[_btn(("✅ " if model == key else "") + label, f"{prefix}pick:{key}")
+                 for key, label in variants]]
+    label = model.upper() if model else "другая модель ElevenLabs"
+    content = (f"🎙 <b>Модель и настройки</b>\n\n"
+               f"Голос: <b>{escape(name)}</b>\nАктивная модель: <b>{label}</b>\n\n"
+               "V2 и V4 сохраняются отдельно для этого голоса. Изменения действуют с новой озвучки.")
+    if model:
+        for field, value in shorts_voice_presets.values(current).items():
+            numeric = f"{value:.2f}".replace(".", ",")
+            keyboard.append([
+                _btn("−", f"{prefix}{field}:{model}-"),
+                _btn(f"{VOICE_FIELD_LABELS[field]} {numeric}", "sh:vcinfo"),
+                _btn("+", f"{prefix}{field}:{model}+"),
+            ])
+        keyboard.append([_btn("↩️ Вернуть исходные настройки", f"{prefix}reset:{model}")])
+    keyboard.append(back)
+    return content, InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+async def change_voice_config(data: str) -> bool:
+    parts = data.split(":")
+    if len(parts) != 5:
+        return False
+    _, _, tag, action, arg = parts
+    async with db().acquire() as conn, conn.transaction():
+        rows = await conn.fetch("SELECT key, value FROM shorts_settings WHERE key = ANY($1::text[]) "
+                                "ORDER BY key FOR UPDATE", list(VOICE_CONFIG_KEYS))
+        context = _voice_config_context(rows)
+        if not context:
+            return False
+        voice, _, current = context
+        if tag != shorts_voice_presets.tag(voice):
+            return False
+        if action in VOICE_FIELD_LABELS:
+            if len(arg) != 3 or arg[:2] != shorts_voice_presets.model(current):
+                return False
+            arg = arg[-1]
+        bank_key = f"lumean_voice_presets:{tag}"
+        bank = _voice_json(await conn.fetchval("SELECT value FROM shorts_settings WHERE key = $1", bank_key))
+        try:
+            updated, bank = shorts_voice_presets.change(current, bank, action, arg)
+        except ValueError:
+            return False
+        await conn.executemany(
+            "INSERT INTO shorts_settings (key, value) VALUES ($1, $2) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            [(key, json.dumps(value, ensure_ascii=False))
+             for key, value in [(bank_key, bank), ("lumean_voice_config", updated)]],
+        )
+    return updated != current
+
+
 async def shorts_clone_menu() -> tuple[str, InlineKeyboardMarkup]:
     text = (
         "🎙 <b>Голос озвучки роликов</b>\n\n"
@@ -9189,6 +9280,7 @@ async def shorts_clone_menu() -> tuple[str, InlineKeyboardMarkup]:
     if await find_saved_clone():
         rows.append([_btn("👤 Мой голос (клон)", "sh:vmine")])
     rows += [
+        [_btn("🎚 Модель и настройки озвучки", "sh:voicecfg")],
         [_btn("🎤 Записать свой голос", "sh:ask:clone")],
         [_btn("🔊 Проверить голос", "sh:ask:voice"), _btn("↩️ Стандартный голос", "sh:clone_off")],
         [_btn("⬅️ Назад", "sh:settings")],
@@ -9449,6 +9541,11 @@ async def shorts_panel(
         await message.answer("🗑 Свои треки убраны — снова играют треки Lumean.")
     elif data == "sh:clone":
         await show(*await shorts_clone_menu())
+    elif data == "sh:voicecfg":
+        await show(*await voice_config_menu())
+    elif data.startswith("sh:vc:"):
+        if await change_voice_config(data):
+            await show(*await voice_config_menu())
     elif data == "sh:clone_off":
         await clone_off(message)
     elif data.startswith("sh:vl:"):
