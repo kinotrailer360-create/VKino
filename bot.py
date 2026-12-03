@@ -93,6 +93,7 @@ from shorts import health as shorts_health
 from shorts import library as shorts_library
 from shorts import direct_stats
 from shorts import tg_feed
+from shorts import tg_feed_mtproto
 from shorts import copycat as shorts_copycat
 from shorts import dub as shorts_dub
 from shorts import lore as shorts_lore
@@ -14437,6 +14438,10 @@ async def posts_auto_loop(bot: Bot) -> None:
                     await tg_feed.sample_subscribers(db(), bot, POST_CHANNEL)
                 except Exception:
                     logging.exception("Telegram feed sample failed")
+                try:
+                    await tg_feed_mtproto.collect(db(), POST_CHANNEL)
+                except Exception:
+                    logging.exception("Telegram MTProto collection failed")
             now = datetime.now(POST_TZ)  # автоплан и «ночь без авто-постов» — по времени автора (Екатеринбург)
             await run_posts_plan(bot, now)
             if (await shorts_setting("posts_auto") == "on" and time.monotonic() - last >= POSTS_EVERY
