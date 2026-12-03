@@ -332,6 +332,7 @@ MIGRATIONS: list[tuple[int, str, str, Step | None]] = [
     (15, "extend configured X sources with insider feeds", "", _add_fast_insiders),
     (16, "add TrailerTrack to configured X sources", "", _add_trailertrack),
     (17, "Telegram feed analytics", __import__("shorts.tg_feed", fromlist=["SQL"]).SQL, None),
+    (18, "MTProto metrics provenance", __import__("shorts.tg_feed_mtproto", fromlist=["SQL"]).SQL, None),
 ]
 
 
