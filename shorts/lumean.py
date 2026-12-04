@@ -318,6 +318,83 @@ async def _order_audio(session: aiohttp.ClientSession, text: str, out: Path, wai
     return await _download(session, (await _wait_files(session, order, wait))[0], out)
 
 
+CONTEXT_QUOTE_TTL = 900
+
+
+def context_profile() -> str:
+    """Fingerprint the selected voice and its complete active settings without changing either."""
+    if SERVICE != "elevenlabs" or not VOICE_ID:
+        raise LumeanError("выберите голос ElevenLabs")
+    config = _config(SERVICE, VOICE_ID)
+    if config["tts_settings"].get("model_id") not in {"eleven_v4", "eleven_multilingual_v2"}:
+        raise LumeanError("соседний текст доступен в VKino для ElevenLabs V2 и V4")
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
+def context_payload(template_id: str, text: str) -> dict[str, Any]:
+    return {"template_id": template_id, "input_text": text, "config_override": {
+        "tts_settings": {"prev_next_text": True, "request_ids": False},
+    }}
+
+
+async def _context_price(session: aiohttp.ClientSession, payload: dict[str, Any]) -> dict[str, int]:
+    data = await _call(session, "POST", "/orders/chunks/preview", json=payload)
+    for _ in range(10):
+        if not isinstance(data, dict) or data.get("status") != "processing":
+            break
+        preview_id = str(data.get("preview_id") or "")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", preview_id):
+            raise LumeanError("Lumean не вернул идентификатор расчёта")
+        await asyncio.sleep(2)
+        data = await _call(session, "GET", f"/orders/chunks/preview/{preview_id}")
+    total = data.get("summary") if isinstance(data, dict) and data.get("status") == "ready" else None
+    if not isinstance(total, dict):
+        raise LumeanError("цена Lumean недоступна, заказ не создан")
+    if total.get("caps_ok") is not True or total.get("has_blocked_content") or total.get("blocked_chunks"):
+        raise LumeanError("Lumean не принял разбивку или часть текста, заказ не создан")
+    keys = ("total_price_units", "total_effective_length", "chunks_count")
+    if any(type(total.get(k)) is not int or total[k] < (0 if k == "total_price_units" else 1) for k in keys):
+        raise LumeanError("Lumean не вернул полную цену, заказ не создан")
+    price = {k: total[k] for k in keys}
+    display = total.get("cost_display") or {}
+    if isinstance(display, dict) and display.get("display_currency") == "rub":
+        rub = (display.get("amounts") or {}).get("rub", {})
+        if isinstance(rub, dict) and type(rub.get("amount")) is int and rub["amount"] >= 0:
+            price["rub_minor"] = rub["amount"]
+    return price
+
+
+async def quote_context(text: str) -> dict[str, Any]:
+    """Free preview of the same single chapter request that will be made after approval."""
+    profile = context_profile()
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
+        template = await _template_id(session, "elevenlabs", VOICE_ID)
+        if profile != context_profile():
+            raise LumeanError("настройки голоса изменились, рассчитайте цену ещё раз")
+        price = await _context_price(session, context_payload(template, text))
+    return {"template": template, "profile": profile, "text": text, "price": price}
+
+
+async def synthesize_context(quote: dict[str, Any], out: Path, reference: str) -> Path:
+    """Run exactly one approved order. Never retry a paid POST automatically."""
+    if quote["profile"] != context_profile():
+        raise LumeanError("настройки голоса изменились, рассчитайте цену ещё раз")
+    payload = context_payload(quote["template"], quote["text"])
+    wait = WAIT + len(quote["text"]) / 5
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=wait + 60)) as session:
+        current = await _context_price(session, payload)
+        if current != quote["price"] or quote["profile"] != context_profile():
+            raise LumeanError("разбивка, цена или настройки изменились, заказ не создан")
+        chars = current["total_effective_length"]
+        async with budget.guard("tts", "tts", chars / 1000 * budget.price("lumean_tts_per_1k"),
+                                "lumean-tts") as reservation:
+            order = await _call(session, "POST", "/orders", json={**payload, "name": reference})
+            await reservation.settle(None, {"chars": chars, "order": str(order["id"])})
+        usage.record("tts_chars", chars)
+        usage.record("tts_orders")
+        return await _download(session, (await _wait_files(session, order, wait))[0], out)
+
+
 async def make_music(prompt: str, out_dir: Path, name: str, variants: int = 2, wait: float = 420, *,
                      duration_seconds: int = 30) -> list[Path]:
     """Инструментальные треки по описанию, 10–30 секунд; цена за вариант."""
