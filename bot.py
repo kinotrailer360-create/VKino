@@ -9178,6 +9178,19 @@ async def find_saved_clone() -> str | None:
 
 
 VOICE_CONFIG_KEYS = ("lumean_service", "lumean_voice", "lumean_voice_name", "lumean_voice_config")
+def _neighbor_setting_key(tag: str, model: str) -> str:
+    return f"lumean_neighbor_text:{tag}:{model}"
+
+
+async def narrator_context_enabled() -> bool:
+    await load_voice()
+    if shorts_lumean.SERVICE != "elevenlabs" or not shorts_lumean.VOICE_ID:
+        return False
+    voice = shorts_lumean.VOICE_ID
+    model = shorts_voice_presets.model(shorts_lumean._config("elevenlabs", voice))
+    return bool(model and await shorts_setting(_neighbor_setting_key(shorts_voice_presets.tag(voice), model)) == "1")
+
+
 VOICE_FIELD_LABELS = {"stability": "Стабильность", "style": "Стиль", "speed": "Скорость"}
 
 
@@ -9234,6 +9247,11 @@ async def voice_config_menu() -> tuple[str, InlineKeyboardMarkup]:
                 _btn("+", f"{prefix}{field}:{model}+"),
             ])
         content += "\n\n" + "\n".join(summary)
+        enabled = await shorts_setting(_neighbor_setting_key(tag, model)) == "1"
+        label = "Вкл" if enabled else "Выкл"
+        keyboard.append([_btn(f"🔗 Соседний текст: {label}", f"{prefix}neighbor:{model}{int(not enabled)}")])
+        content += "\n\n" + ("Соседний текст действует в «🎙 Озвучка»: глава одним заказом, "
+                              "сначала бесплатный расчёт, затем подтверждение.")
         keyboard.append([_btn("↩️ Вернуть исходные настройки", f"{prefix}reset:{model}")])
     keyboard.append(back)
     return content, InlineKeyboardMarkup(inline_keyboard=keyboard)
@@ -9253,6 +9271,16 @@ async def change_voice_config(data: str) -> bool:
         voice, _, current = context
         if tag != shorts_voice_presets.tag(voice):
             return False
+        if action == "neighbor":
+            model = shorts_voice_presets.model(current)
+            if not model or arg not in {f"{model}0", f"{model}1"}:
+                return False
+            await conn.execute(
+                "INSERT INTO shorts_settings (key, value) VALUES ($1, $2) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                _neighbor_setting_key(tag, model), arg[-1],
+            )
+            return True
         if action in VOICE_FIELD_LABELS:
             if len(arg) != 3 or arg[:2] != shorts_voice_presets.model(current):
                 return False
@@ -15170,7 +15198,7 @@ async def post_buttons(callback: CallbackQuery, state: FSMContext) -> None:
     if action == "nar":
         await narrator_start(message, state)
         return
-    if kind in {"narv", "naredit", "narfix", "narinton", "narok"}:
+    if kind in {"narv", "naredit", "narfix", "narinton", "narok", "narconfirm"}:
         await narrator_action(message, state, kind, arg)
         return
     if action == "wvre":
@@ -15554,7 +15582,8 @@ async def narrator_start(message: Message, state: FSMContext) -> None:
     await state.set_state(PostState.narrate)
     await message.answer(
         "🎙 <b>Озвучка</b> — пришли текст сообщением или файлом .txt / .docx (до 20 000 знаков).\n"
-        "Проверю текст, подготовлю произношение и автоматически пришлю MP3. "
+        "Проверю текст и подготовлю произношение. Если включён «Соседний текст», "
+        "сначала покажу цену и попрошу подтвердить заказ. "
         "Видео и музыку создавать не буду.\n\n<i>Передумал — /cancel</i>")
 
 
@@ -15570,6 +15599,9 @@ async def narrator_action(message: Message, state: FSMContext, action: str, revi
     if action == "narv":
         await state.clear()
         await narrator_voice(message, revision)
+    elif action == "narconfirm":
+        await state.clear()
+        await narrator_confirm_context(message, revision)
     elif action == "narok":
         if not saved.get("ready"):
             await message.answer("Сначала получи готовый MP3.")
@@ -15588,7 +15620,7 @@ async def narrator_action(message: Message, state: FSMContext, action: str, revi
         await narrator_show_text(message.bot, message.chat.id, saved["clean"])
         await message.answer("✏️ Пришли полный исправленный текст. " +
                              ("Для интонации можно поправить вопросы, восклицания, паузы и разбивку на предложения. " if action == "narinton" else "") +
-                             "Озвучка обновится автоматически. /cancel — отмена.")
+                             "С «Соседним текстом» перед заказом покажу цену. /cancel — отмена.")
     elif action == "narfix":
         await state.clear()
         await state.set_state(PostState.narrate_pronounce)
@@ -15690,8 +15722,7 @@ async def narrate_text(message: Message, state: FSMContext) -> None:
                         await message.bot.send_message(chat_id, "✍️ <b>Правки:</b>\n" + "\n".join(fixes))
                     if res.get("notices"):
                         await message.bot.send_message(chat_id, "⚠️ " + "\n".join(map(escape, res["notices"])))
-                    await _edit_quiet(wait, "🎙 Создаю MP3 через ElevenLabs. Повторно текст не отправляй.")
-                    await narrator_render(message, saved, saved["speech"])
+                    await narrator_submit_or_quote(message, saved, wait)
                 with contextlib.suppress(TelegramBadRequest):
                     await wait.delete()
             except Exception as exc:
@@ -15700,16 +15731,83 @@ async def narrate_text(message: Message, state: FSMContext) -> None:
     _run_job(narrate_job)
 
 
-async def narrator_render(message: Message, saved: dict, speech: list[str]) -> None:
+async def narrator_submit_or_quote(message: Message, saved: dict, status: Message) -> None:
+    if not await narrator_context_enabled():
+        await _edit_quiet(status, "🎙 Создаю MP3 через ElevenLabs…")
+        await narrator_render(message, saved, saved["speech"])
+        return
+    await _edit_quiet(status, "🔗 Считаю стоимость главы с соседним текстом. Заказ ещё не создан.")
+    text = "\n{{pause=0.25}}\n".join(shorts_daily._for_lumean(t) for t in saved["speech"])
+    quote = await shorts_lumean.quote_context(text)
+    quote["expires"] = time.time() + shorts_lumean.CONTEXT_QUOTE_TTL
+    saved["context_quote"] = quote
+    await set_shorts_setting(f"narrator_last:{message.chat.id}", json.dumps(saved, ensure_ascii=False))
+    count, price = quote["price"]["chunks_count"], quote["price"]["total_price_units"]
+    rub = quote["price"].get("rub_minor")
+    estimate = f" (≈ {rub // 100},{rub % 100:02d} ₽)" if rub is not None else ""
+    note = ("\nLumean разбил текст на один фрагмент: слушать стык в этом заказе не получится."
+            if count == 1 else "")
+    await message.answer(
+        f"🔗 <b>Соседний текст</b>\nФрагментов: <b>{count}</b>\nПо расчёту: <b>{price} токенов Lumean</b>{estimate}."
+        f"{note}\nРасчёт действует 15 минут. Без нажатия кнопки заказ не запущу.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [_btn("🎙 Озвучить за эту цену", f"pt:narconfirm:{saved['revision']}")],
+            [_btn("✏️ Исправить текст", f"pt:naredit:{saved['revision']}")],
+        ]),
+    )
+
+
+async def narrator_confirm_context(message: Message, revision: str) -> None:
+    if narrator_lock.locked():
+        await message.answer("🎙 Сейчас готовится озвучка. Дождись результата.")
+        return
+    async with narrator_lock:
+        saved = await narrator_saved(message.chat.id)
+        quote = saved.get("context_quote")
+        if saved.get("revision") != revision or not quote or quote["expires"] < time.time():
+            await message.answer("Расчёт устарел или уже использован. Нажми «Переозвучить», чтобы рассчитать заново.")
+            return
+        if shorts_lock.locked():
+            await message.answer("⏳ Сейчас идёт другая сборка. Нажми подтверждение ещё раз после её завершения.")
+            return
+        async with shorts_lock:
+            if not await narrator_context_enabled() or quote["profile"] != shorts_lumean.context_profile():
+                await message.answer("Настройки изменились. Нажми «Переозвучить» для нового расчёта.")
+                return
+            # Consume the button before issuing a paid request, including across restart or timeout.
+            saved.pop("context_quote")
+            await set_shorts_setting(f"narrator_last:{message.chat.id}", json.dumps(saved, ensure_ascii=False))
+            ref = f"KinoMir360 context {revision}"
+            status = await message.answer("🎙 Озвучиваю главу одним заказом…")
+            try:
+                await narrator_render(message, saved, saved["speech"], context_quote=quote)
+                with contextlib.suppress(TelegramBadRequest):
+                    await status.delete()
+            except Exception as exc:
+                logging.exception("Narrator contextual order failed")
+                await _edit_quiet(status, f"❌ <code>{escape(_safe_err(exc)[:270])}</code>\n"
+                                  f"Повтор автоматически не запускался. Перед новой попыткой проверь "
+                                  f"заказ в Lumean: <code>{escape(ref)}</code>.")
+
+
+async def narrator_render(message: Message, saved: dict, speech: list[str],
+                          context_quote: dict | None = None) -> None:
     work = SHORTS_DIR / f"narr_{time.time_ns()}"
     try:
         await load_voice()
-        res = await shorts_narrator.voice(speech, work)
+        if context_quote is None:
+            res = await shorts_narrator.voice(speech, work)
+        else:
+            work.mkdir(parents=True, exist_ok=True)
+            file = await shorts_lumean.synthesize_context(
+                context_quote, work / "chapter.mp3", f"KinoMir360 context {saved['revision']}")
+            res = {"file": file, "hits": 0, "issues": [], "note": "Соседний текст: один заказ на всю главу."}
         mp3 = work / "narration.mp3"
         await shorts_weekly._run("ffmpeg", "-v", "error", "-y", "-i", str(res["file"]), "-c:a", "libmp3lame",
                                  "-b:a", "192k", str(mp3))
         # Сохраняем именно прослушиваемую версию, с ключами фактического голоса и настроек.
-        keys = [shorts_daily._voice_key(shorts_daily._for_lumean(t), shorts_lumean.PAUSE) for t in speech]
+        keys = ([shorts_daily._voice_key(shorts_daily._for_lumean(t), shorts_lumean.PAUSE) for t in speech]
+                if context_quote is None else [])
         archived = shorts_voice_library.stage(message.chat.id, saved["revision"], mp3, work, keys, saved["clean"], speech)
         note = f"\n💾 Из уже оплаченных: {res['hits']} из {res['total']} фраз." if res["hits"] else ""
         if not archived:
@@ -15752,12 +15850,12 @@ async def narrator_voice(message: Message, revision: str = "") -> None:
                     speech = await shorts_daily.spoken_lines(current["clean"], careful=True, ai_timeout=20, notices=notices)
                     if notices:
                         await message.answer("⚠️ " + "\n".join(map(escape, notices)))
-                    await _edit_quiet(status, "🎙 Создаю MP3 через ElevenLabs…")
+                    current.pop("context_quote", None)
                     current["speech"] = speech
                     current["ready"] = False
                     current["revision"] = str(time.time_ns())
                     await set_shorts_setting(f"narrator_last:{message.chat.id}", json.dumps(current, ensure_ascii=False))
-                    await narrator_render(message, current, speech)
+                    await narrator_submit_or_quote(message, current, status)
                 with contextlib.suppress(TelegramBadRequest):
                     await status.delete()
             except Exception as exc:
