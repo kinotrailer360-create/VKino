@@ -11635,6 +11635,7 @@ post_lock = asyncio.Lock()
 class PostState(StatesGroup):
     manual = State()
     media = State()
+    narrate_mode = State()
     narrate = State()
     narrate_pronounce = State()
     edit = State()
@@ -15198,6 +15199,9 @@ async def post_buttons(callback: CallbackQuery, state: FSMContext) -> None:
     if action == "nar":
         await narrator_start(message, state)
         return
+    if kind == "narmode":
+        await narrator_choose_mode(message, state, arg)
+        return
     if kind in {"narv", "naredit", "narfix", "narinton", "narok", "narconfirm"}:
         await narrator_action(message, state, kind, arg)
         return
@@ -15578,13 +15582,60 @@ async def narrator_start(message: Message, state: FSMContext) -> None:
     if narrator_lock.locked():
         await message.answer("🎙 Сейчас готовится озвучка. Дождись результата.")
         return
+    token = os.urandom(8).hex()
     await state.clear()
-    await state.set_state(PostState.narrate)
+    await state.set_state(PostState.narrate_mode)
+    await state.update_data(narrator_menu_token=token)
     await message.answer(
-        "🎙 <b>Озвучка</b> — пришли текст сообщением или файлом .txt / .docx (до 20 000 знаков).\n"
-        "Проверю текст и подготовлю произношение. Если включён «Соседний текст», "
-        "сначала покажу цену и попрошу подтвердить заказ. "
-        "Видео и музыку создавать не буду.\n\n<i>Передумал — /cancel</i>")
+        "🎙 <b>Как озвучить этот текст?</b>\n"
+        "Обычная — как раньше. С соседним текстом — для цельного звучания длинной записи; "
+        "перед заказом покажу цену. Текущий голос и настройки не изменятся.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [_btn("🎙 Обычная", f"pt:narmode:{token}:normal")],
+            [_btn("🔗 С соседним текстом", f"pt:narmode:{token}:context")],
+        ]),
+    )
+
+
+async def narrator_choose_mode(message: Message, state: FSMContext, selection: str) -> None:
+    token, _, mode = selection.partition(":")
+    data = await state.get_data()
+    if (await state.get_state() != PostState.narrate_mode.state
+            or not token or data.get("narrator_menu_token") != token
+            or mode not in {"normal", "context"}):
+        await message.answer("Этот выбор уже неактуален. Нажми «🎙 Озвучка» ещё раз.")
+        return
+    if narrator_lock.locked():
+        await message.answer("🎙 Сейчас готовится озвучка. Дождись результата.")
+        return
+    if mode == "context":
+        await load_voice()
+        try:
+            shorts_lumean.context_profile()
+        except shorts_lumean.LumeanError as exc:
+            await message.answer("⚠️ " + escape(str(exc)) + ". Или выбери обычную озвучку.")
+            return
+        # The menu may have been replaced while loading the voice.
+        if (await state.get_state() != PostState.narrate_mode.state
+                or (await state.get_data()).get("narrator_menu_token") != token):
+            await message.answer("Этот выбор уже неактуален. Нажми «🎙 Озвучка» ещё раз.")
+            return
+    await state.set_data({"narrator_mode": mode})
+    await state.set_state(PostState.narrate)
+    mode_note = ("Сначала покажу цену. Заказ начнётся только после подтверждения."
+                 if mode == "context" else "Озвучка без соседнего текста.")
+    await message.answer(
+        "🎙 Пришли полный текст одним сообщением или файлом .txt / .docx (до 20 000 знаков).\n"
+        f"{mode_note} Видео и музыку создавать не буду.\n\n<i>Передумал — /cancel</i>"
+    )
+
+
+async def narrator_uses_context(saved: dict) -> bool:
+    mode = saved.get("mode")
+    if mode in {"normal", "context"}:
+        return mode == "context"
+    # Continue already-started jobs that predate the picker.
+    return await narrator_context_enabled()
 
 
 async def narrator_action(message: Message, state: FSMContext, action: str, revision: str) -> None:
@@ -15616,7 +15667,7 @@ async def narrator_action(message: Message, state: FSMContext, action: str, revi
     elif action in {"naredit", "narinton"}:
         await state.clear()
         await state.set_state(PostState.narrate)
-        await state.update_data(narrator_revision=revision)
+        await state.update_data(narrator_revision=revision, narrator_mode=saved.get("mode"))
         await narrator_show_text(message.bot, message.chat.id, saved["clean"])
         await message.answer("✏️ Пришли полный исправленный текст. " +
                              ("Для интонации можно поправить вопросы, восклицания, паузы и разбивку на предложения. " if action == "narinton" else "") +
@@ -15671,6 +15722,7 @@ async def narrate_text(message: Message, state: FSMContext) -> None:
         return
     data = await state.get_data()
     expected = data.get("narrator_revision")
+    mode = data.get("narrator_mode")
     if expected and (await narrator_saved(message.chat.id)).get("revision") != expected:
         await state.clear()
         await message.answer("Эта озвучка уже неактуальна. Открой последний результат.")
@@ -15707,6 +15759,8 @@ async def narrate_text(message: Message, state: FSMContext) -> None:
                     res = await shorts_narrator.prepare(GEMINI_API_KEY, text)
                     revision = str(time.time_ns())
                     saved = {"clean": res["clean"], "speech": res["speech"], "revision": revision}
+                    if mode in {"normal", "context"}:
+                        saved["mode"] = mode
                     await set_shorts_setting(f"narrator_last:{chat_id}", json.dumps(saved, ensure_ascii=False))
                     fixes = []
                     size = 0
@@ -15732,12 +15786,13 @@ async def narrate_text(message: Message, state: FSMContext) -> None:
 
 
 async def narrator_submit_or_quote(message: Message, saved: dict, status: Message) -> None:
-    if not await narrator_context_enabled():
-        await _edit_quiet(status, "🎙 Создаю MP3 через ElevenLabs…")
+    if not await narrator_uses_context(saved):
+        await _edit_quiet(status, "🎙 Создаю MP3…")
         await narrator_render(message, saved, saved["speech"])
         return
     await _edit_quiet(status, "🔗 Считаю стоимость главы с соседним текстом. Заказ ещё не создан.")
     text = "\n{{pause=0.25}}\n".join(shorts_daily._for_lumean(t) for t in saved["speech"])
+    await load_voice()
     quote = await shorts_lumean.quote_context(text)
     quote["expires"] = time.time() + shorts_lumean.CONTEXT_QUOTE_TTL
     saved["context_quote"] = quote
@@ -15771,7 +15826,13 @@ async def narrator_confirm_context(message: Message, revision: str) -> None:
             await message.answer("⏳ Сейчас идёт другая сборка. Нажми подтверждение ещё раз после её завершения.")
             return
         async with shorts_lock:
-            if not await narrator_context_enabled() or quote["profile"] != shorts_lumean.context_profile():
+            active_profile = None
+            if await narrator_uses_context(saved):
+                if saved.get("mode") == "context":
+                    await load_voice()
+                with contextlib.suppress(shorts_lumean.LumeanError):
+                    active_profile = shorts_lumean.context_profile()
+            if active_profile is None or quote["profile"] != active_profile:
                 await message.answer("Настройки изменились. Нажми «Переозвучить» для нового расчёта.")
                 return
             # Consume the button before issuing a paid request, including across restart or timeout.
