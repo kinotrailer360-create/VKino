@@ -154,3 +154,111 @@ def test_telegram_confirmation_is_one_time(profile, monkeypatch):
     asyncio.run(scenario())
     assert len(jobs) == 1
     assert "уже использован" in shown[-1]
+
+
+def test_narrator_button_selects_mode_for_this_text_only(profile, monkeypatch):
+    from types import SimpleNamespace
+    from aiogram.fsm.context import FSMContext
+    from aiogram.fsm.storage.base import StorageKey
+    from aiogram.fsm.storage.memory import MemoryStorage
+    monkeypatch.setenv("BOT_TOKEN", "123456:fake-test-token-not-sent")
+    monkeypatch.setenv("KINOPOISK_TOKEN", "fake-test-token-not-sent")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://test:test@localhost/test")
+    import bot
+
+    shown = []
+    async def answer(text=None, **kwargs):
+        shown.append((text, kwargs.get("reply_markup")))
+
+    async def load_voice():
+        pass
+
+    async def do_not_write(*args):
+        pytest.fail("The picker must not persist a voice setting")
+
+    monkeypatch.setattr(bot, "ADMIN_IDS", {1})
+    monkeypatch.setattr(bot, "load_voice", load_voice)
+    monkeypatch.setattr(bot, "set_shorts_setting", do_not_write)
+    user = SimpleNamespace(id=1)
+    message = SimpleNamespace(chat=SimpleNamespace(id=1), from_user=user, answer=answer)
+    state = FSMContext(MemoryStorage(), StorageKey(bot_id=10, chat_id=1, user_id=1))
+
+    async def click(data):
+        await bot.post_buttons(SimpleNamespace(from_user=user, message=message, data=data, answer=answer), state)
+
+    async def scenario():
+        await click("pt:nar")
+        assert await state.get_state() == bot.PostState.narrate_mode.state
+        buttons = [row[0] for row in shown[-1][1].inline_keyboard]
+        assert [x.text for x in buttons] == ["🎙 Обычная", "🔗 С соседним текстом"]
+        await click(buttons[1].callback_data)
+        assert await state.get_state() == bot.PostState.narrate.state
+        assert await state.get_data() == {"narrator_mode": "context"}
+        assert "после подтверждения" in shown[-1][0]
+
+        await click("pt:nar")
+        current = [row[0] for row in shown[-1][1].inline_keyboard]
+        await click(buttons[1].callback_data)
+        assert "неактуален" in shown[-1][0]
+        await click(current[0].callback_data)
+        assert await state.get_data() == {"narrator_mode": "normal"}
+
+    asyncio.run(scenario())
+
+
+def test_per_text_mode_overrides_default_without_starting_paid_job(profile, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    monkeypatch.setenv("BOT_TOKEN", "123456:fake-test-token-not-sent")
+    monkeypatch.setenv("KINOPOISK_TOKEN", "fake-test-token-not-sent")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://test:test@localhost/test")
+    import bot
+
+    stored, calls = {}, []
+    async def never_use_global():
+        pytest.fail("Explicit mode must not read the global context toggle")
+
+    async def load_voice():
+        pass
+
+    async def setting(key, value):
+        assert key == "narrator_last:1"
+        stored.clear()
+        stored.update(json.loads(value))
+
+    async def current(chat_id):
+        return deepcopy(stored)
+
+    async def quote(text):
+        calls.append("preview")
+        return {"price": PRICE, "profile": lumean.context_profile()}
+
+    async def render(message, saved, speech, context_quote=None):
+        calls.append("context" if context_quote else "normal")
+        if context_quote:
+            assert "context_quote" not in stored
+
+    async def answer(*args, **kwargs):
+        return SimpleNamespace(delete=load_voice)
+
+    monkeypatch.setattr(bot, "load_voice", load_voice)
+    monkeypatch.setattr(bot, "narrator_context_enabled", never_use_global)
+    monkeypatch.setattr(bot, "narrator_saved", current)
+    monkeypatch.setattr(bot, "set_shorts_setting", setting)
+    monkeypatch.setattr(bot, "_edit_quiet", answer)
+    monkeypatch.setattr(bot, "narrator_render", render)
+    monkeypatch.setattr(lumean, "quote_context", quote)
+    message = SimpleNamespace(chat=SimpleNamespace(id=1), answer=answer)
+
+    async def scenario():
+        saved = {"speech": ["Тест."], "revision": "new", "mode": "context"}
+        await bot.narrator_submit_or_quote(message, saved, message)
+        assert calls == ["preview"]
+        assert stored["mode"] == "context"
+        await bot.narrator_confirm_context(message, "new")
+        await bot.narrator_confirm_context(message, "new")
+        assert calls == ["preview", "context"]
+        await bot.narrator_submit_or_quote(message, {**saved, "mode": "normal"}, message)
+        assert calls == ["preview", "context", "normal"]
+
+    asyncio.run(scenario())
