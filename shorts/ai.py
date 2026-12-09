@@ -26,6 +26,7 @@ import aiohttp
 from PIL import Image, ImageDraw, ImageFont
 
 from . import budget
+from . import humantext
 from . import lumean_pricing
 from . import luna
 from . import usage as usage_log
@@ -3320,7 +3321,9 @@ async def edit_lines(key: str, texts: list[str], *, allow_paid: bool = True) -> 
     if not texts:
         return [], []
     listing = "\n".join(f"{n + 1}. {t}" for n, t in enumerate(texts))
-    prompt = (EDITOR_RULES + "\n\nОтветь только JSON: {\"lines\": [\"фраза 1\", …] — ровно " + str(len(texts))
+    pilot = humantext.enabled()
+    rules = EDITOR_RULES + ("\n" + humantext.RULES if pilot else "")
+    prompt = (rules + "\n\nОтветь только JSON: {\"lines\": [\"фраза 1\", …] — ровно " + str(len(texts))
               + " фраз в том же порядке, \"fixes\": [\"что исправлено: было → стало (вид ошибки)\", …]}\n\n"
               "ТЕКСТ:\n" + listing)
     try:
@@ -3336,6 +3339,11 @@ async def edit_lines(key: str, texts: list[str], *, allow_paid: bool = True) -> 
     out = [new if new and len(old) * 0.6 <= len(new) <= len(old) * 1.6 + 20 else old
            for old, new in zip(texts, got)]
     fixes = [re.sub(r"\s+", " ", str(f)).strip()[:200] for f in data.get("fixes") or [] if str(f).strip()][:40]
+    if pilot:
+        for i, (old, new) in enumerate(zip(texts, out)):
+            if not humantext.protected_equal(old, new):
+                out[i] = old
+                fixes.append(f"HumanText: фраза {i + 1} сохранена — риск изменения фактов, цитаты или статуса новости")
     return out, fixes
 
 
