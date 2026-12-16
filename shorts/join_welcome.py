@@ -1,4 +1,7 @@
 import logging
+import os
+import re
+from pathlib import Path
 
 from aiogram import Bot, Router
 from aiogram.exceptions import TelegramAPIError
@@ -17,6 +20,15 @@ WELCOME = (
 def build_join_welcome_router(channel_id: int) -> Router:
     if channel_id >= 0:
         raise ValueError("Expected a negative Telegram channel ID")
+    link_path = Path(os.getenv("VKINO_DATA", "/data")) / ".join_welcome_360_link"
+    try:
+        channel_link = link_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        channel_link = ""
+    if not re.fullmatch(r"https://t\.me/\+[A-Za-z0-9_-]+", channel_link):
+        channel_link = ""
+
+    preview = LinkPreviewOptions(is_disabled=True)
     welcome_router = Router(name="join_welcome_360")
 
     @welcome_router.chat_join_request()
@@ -29,13 +41,39 @@ def build_join_welcome_router(channel_id: int) -> Router:
                 chat_id=request.user_chat_id,
                 text=WELCOME,
                 parse_mode=None,
-                link_preview_options=LinkPreviewOptions(is_disabled=True),
+                link_preview_options=preview,
                 request_timeout=8,
             )
         except TelegramAPIError as exc:
             logger.info("360 welcome unavailable: %s", type(exc).__name__)
-        await bot.approve_chat_join_request(
+        confirmation = None
+        if channel_link:
+            try:
+                # A requester can be contacted only until their request is processed.
+                confirmation = await bot.send_message(
+                    chat_id=request.user_chat_id,
+                    text=f'🎬 Канал «360»\n{channel_link}',
+                    parse_mode=None,
+                    link_preview_options=preview,
+                    request_timeout=8,
+                )
+            except TelegramAPIError as exc:
+                logger.info("360 channel link message unavailable: %s", type(exc).__name__)
+
+        approved = await bot.approve_chat_join_request(
             chat_id=channel_id, user_id=request.from_user.id, request_timeout=12
         )
+        if approved and confirmation is not None:
+            try:
+                await bot.edit_message_text(
+                    chat_id=request.user_chat_id,
+                    message_id=confirmation.message_id,
+                    text=f'✅ Заявка принята! Переходи в канал «360»:\n{channel_link}',
+                    parse_mode=None,
+                    link_preview_options=preview,
+                    request_timeout=8,
+                )
+            except TelegramAPIError as exc:
+                logger.info("360 approval message edit unavailable: %s", type(exc).__name__)
 
     return welcome_router
