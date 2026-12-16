@@ -14,7 +14,8 @@ WELCOME = (
     "🎬 Telegram: https://t.me/KinoMir360\n"
     "▶️ YouTube: https://www.youtube.com/@KinoMir360\n"
     "💬 MAX: https://max.ru/se14155241_biz\n"
-    "📺 ВК: https://vk.ru/v_v_kino"
+    "📺 ВК: https://vk.ru/v_v_kino\n\n"
+    "🍿 Смотреть кино онлайн в Telegram: https://t.me/VKino_360bot?start=997_31770422"
 )
 
 def build_join_welcome_router(channel_id: int) -> Router:
