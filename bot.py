@@ -20866,16 +20866,6 @@ async def main() -> None:
         shorts_script_task.parse, show_structured_plan, shorts_lock.locked,
         news_preview=studio_news_preview, news_handoff=studio_news_handoff, news_photo=studio_news_photo,
     ))
-    join_config = Path(os.getenv("VKINO_DATA", "/data")) / ".join_welcome_360_id"
-    if join_config.is_file():
-        try:
-            from shorts.join_welcome import build_join_welcome_router
-
-            join_channel_id = int(join_config.read_text(encoding="utf-8").strip())
-            dp.include_router(build_join_welcome_router(join_channel_id))
-            logging.info("360 join welcome enabled")
-        except (OSError, ValueError):
-            logging.warning("360 join welcome disabled: invalid configuration")
     dp.include_router(contact_router)
     dp.include_router(daily_short_router)
     dp.include_router(router)
