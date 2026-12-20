@@ -17,7 +17,7 @@ import shutil
 import time
 import weakref
 from datetime import date, datetime, timedelta, timezone
-from html import escape
+from html import escape, unescape
 from types import SimpleNamespace
 from pathlib import Path
 from typing import Any
@@ -33,6 +33,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.utils.text_decorations import html_decoration
 from aiogram.types import (
     BotCommand,
     BotCommandScopeChat,
@@ -11906,6 +11907,10 @@ class AlreadyPublishing(RuntimeError):
     pass
 
 
+class SpoilerPublicationHeld(RuntimeError):
+    pass
+
+
 async def _claim_publish(chat_id: int, first: int, force: bool = False) -> bool:
     """Атомарно занять пост для публикации: True — можно публиковать. Второе нажатие, кнопка + расписание или
     повтор после перезапуска получат False, пока идёт первая публикация."""
@@ -11932,7 +11937,7 @@ async def publish_post(bot: Bot, chat_id: int, first: int, actor: int | None = N
     try:
         await _publish_post(bot, chat_id, first)
     except Exception as exc:
-        status = 'failed' if isinstance(exc, (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter)) else 'uncertain'
+        status = 'failed' if isinstance(exc, (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter, SpoilerPublicationHeld)) else 'uncertain'
         await db().execute("UPDATE ai_drafts SET status = $3, updated_at = NOW() "
                            "WHERE chat_id = $1 AND first_id = $2", chat_id, first, status)
         await audit(chat_id, first, actor, "publish_failed", {"error": _safe_err(exc)[:300]})
@@ -11954,11 +11959,19 @@ async def _publish_post(bot: Bot, chat_id: int, first: int) -> None:
     опубликованным (повторное нажатие спросит подтверждение)."""
     meta = await _post_meta(chat_id, first)
     button = meta.get("button")
+    # Per-message flag: the VK mirror already blocks protected posts.
+    # Do not change channel-wide settings or disable ordinary crossposting.
+    protection = {"protect_content": True} if meta.get("text_spoiler") or meta.get("media_spoiler") else {}
+    if protection and os.getenv("VKINO_VERIFIED_SPOILER_MIRRORS") != "1":
+        raise SpoilerPublicationHeld(
+            "Черновик со спойлером не отправлен: перенос в MAX может раскрыть его. "
+            "Для общей ленты используй отдельный пост без сюжетных деталей."
+        )
     if button and len(meta["ids"]) == 1:  # пост со ссылкой-кнопкой (бот, буст): копируем вместе с кнопкой
         await bot.copy_message(POST_CHANNEL, chat_id, meta["ids"][0], reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text=button["text"], url=button["url"])]]))
+            inline_keyboard=[[InlineKeyboardButton(text=button["text"], url=button["url"])]]), **protection)
     else:
-        await bot.copy_messages(POST_CHANNEL, chat_id, meta["ids"])
+        await bot.copy_messages(POST_CHANNEL, chat_id, meta["ids"], **protection)
     try:
         await _publish_post_poll(bot, meta)
     except Exception:
@@ -14455,6 +14468,9 @@ async def publish_due(bot: Bot) -> None:
             if isinstance(exc, TelegramRetryAfter) and row["attempts"] < 5:
                 status, delay = "queued", max(30, int(exc.retry_after))
                 text = f"⏳ Telegram ограничил отправку. Задание сохранено; повторю через {delay} с."
+            elif isinstance(exc, SpoilerPublicationHeld):
+                status, delay = "failed", 0
+                text = str(exc)
             elif isinstance(exc, (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter)):
                 status, delay = "failed", 0
                 text = "❌ Пост не отправлен. Задание сохранено: " + _safe_err(exc)[:200]
@@ -14940,7 +14956,7 @@ async def post_buttons(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer()
         await state.clear()
         await state.set_state(PostState.manual)
-        await message.answer("✍️ Напиши текст поста. Я сохраню его как черновик; затем можно будет добавить фото/видео, отредактировать текст, опубликовать сейчас или поставить в расписание.\n\n/cancel — отмена.")
+        await message.answer("🖼 Сначала пришли фото, видео или альбом. Текст можно добавить подписью сразу или прислать следующим сообщением. Если медиа не нужно, просто пришли текст.\n\n/cancel — отмена.")
         return
     if kind == "vis" and arg.isdigit():
         await callback.answer()
@@ -15016,6 +15032,10 @@ async def post_buttons(callback: CallbackQuery, state: FSMContext) -> None:
             await message.answer('⚠️ Исход прошлой публикации требует проверки. Проверь канал перед повтором.',
                                  reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                                      _btn('Проверил канал — опубликовать повторно', f'pt:pf:{arg}')]]))
+            return
+        except SpoilerPublicationHeld as exc:
+            await callback.answer()
+            await message.answer(str(exc), parse_mode=None)
             return
         except AlreadyPublishing:
             await callback.answer("⏳ Уже публикую — секунду")
@@ -16099,12 +16119,9 @@ async def post_media_collect(message: Message, state: FSMContext) -> None:
             await state.clear()
             return
         buf = _media_buf.setdefault(chat_id, {"first": first, "items": [], "groups": set()})
-    if message.photo:
-        buf["items"].append({"type": "photo", "id": message.photo[-1].file_id})
-    elif message.video:
-        buf["items"].append({"type": "video", "id": message.video.file_id})
-    elif message.animation:
-        buf["items"].append({"type": "animation", "id": message.animation.file_id})
+    item = _post_media_info(message)
+    if item:
+        buf["items"].append(item)
     group = message.media_group_id or ""
     if group:
         if group in buf["groups"]:
@@ -16122,24 +16139,73 @@ async def post_media_collect(message: Message, state: FSMContext) -> None:
 _media_buf: dict[int, dict[str, Any]] = {}  # чат → медиа, присланные для замены в посте
 
 
-async def _post_parts(bot: Bot, chat_id: int, ids: list[int]) -> tuple[str, list[dict[str, str]]]:
+def _post_media_info(message: Message) -> dict[str, Any] | None:
+    for kind in ("photo", "video", "animation"):
+        media = getattr(message, kind)
+        if media:
+            return {"type": kind, "id": (media[-1] if kind == "photo" else media).file_id,
+                    "spoiler": bool(message.has_media_spoiler)}
+    return None
+
+
+def _post_visible_length(markup: str) -> int:
+    text = unescape(re.sub(r"<[^>]*>", "", markup))
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _manual_post_markup(text: str, entities: list[Any] | None) -> str:
+    # Only trim the suffix: Telegram's entity offsets are in UTF-16 and
+    # continue to refer to the unchanged prefix (including leading spaces).
+    body = re.sub(r"\s*🎬 KinoMir360 \| YouTube( \| KinoMir360 в MAX)?\s*$", "", text.rstrip()).rstrip()
+    end = len(body.encode("utf-16-le")) // 2
+    clipped = [e.model_copy(update={"length": min(e.length, end - e.offset)})
+               for e in entities or [] if e.offset < end and e.length > 0]
+    return html_decoration.unparse(body, clipped) + SIGNATURE if body.strip() else ""
+
+
+def _post_spoiler_flags(markup: str, media: list[dict[str, Any]]) -> dict[str, bool]:
+    return {"text_spoiler": "<tg-spoiler>" in markup,
+            "media_spoiler": any(m.get("spoiler") for m in media)}
+
+
+async def _send_post_media(bot: Bot, chat_id: int, media: list[dict[str, Any]], markup: str) -> tuple[list[int], str]:
+    """Media precedes the caption, including on the over-limit fallback."""
+    media = media[:10]
+    overflow = _post_visible_length(markup) > 1024
+    caption = None if overflow else markup
+    if len(media) > 1 and all(m["type"] != "animation" for m in media):
+        items = []
+        for k, item in enumerate(media):
+            args = dict(media=item["id"], caption=caption if k == 0 else None, parse_mode="HTML",
+                        show_caption_above_media=False, has_spoiler=bool(item.get("spoiler")))
+            items.append(InputMediaVideo(**args, supports_streaming=True)
+                         if item["type"] == "video" else InputMediaPhoto(**args))
+        ids = [m.message_id for m in await bot.send_media_group(chat_id, items)]
+    else:
+        ids = []
+        for k, item in enumerate(media):
+            send = getattr(bot, f"send_{item['type']}")
+            args = {"supports_streaming": True} if item["type"] == "video" else {}
+            sent = await send(chat_id, item["id"], caption=caption if k == 0 else None, parse_mode="HTML",
+                              show_caption_above_media=False, has_spoiler=bool(item.get("spoiler")), **args)
+            ids.append(sent.message_id)
+    if overflow:
+        ids.append((await bot.send_message(chat_id, markup, parse_mode="HTML", disable_web_page_preview=True)).message_id)
+    return ids, "text" if overflow else "caption"
+
+
+async def _post_parts(bot: Bot, chat_id: int, ids: list[int]) -> tuple[str, list[dict[str, Any]]]:
     """Текст (HTML) и медиа готового поста: Bot API не отдаёт сообщения по номеру — пересылаем их себе,
     читаем и удаляем пересланное."""
     caption, media = "", []
     for mid in ids:
-        try:
-            fwd = await bot.forward_message(chat_id, chat_id, mid, disable_notification=True)
-        except TelegramBadRequest:
-            continue
+        fwd = await bot.forward_message(chat_id, chat_id, mid, disable_notification=True)
         try:
             if not caption and (fwd.caption or fwd.text):
                 caption = fwd.html_text
-            if fwd.photo:
-                media.append({"type": "photo", "id": fwd.photo[-1].file_id})
-            elif fwd.video:
-                media.append({"type": "video", "id": fwd.video.file_id})
-            elif fwd.animation:
-                media.append({"type": "animation", "id": fwd.animation.file_id})
+            item = _post_media_info(fwd)
+            if item:
+                media.append(item)
         finally:
             try:
                 await bot.delete_message(chat_id, fwd.message_id)
@@ -16153,36 +16219,23 @@ async def post_set_media(bot: Bot, chat_id: int, first: int, new: list[dict[str,
     """Пост с новыми фото/видео: текст тот же, медиа — присланные (замена) или старые + присланные; старый
     вариант поста удаляется, новый — с теми же кнопками (опубликовать, позже, поправить…)."""
     meta = await _post_meta(chat_id, first)
-    caption, old = await _post_parts(bot, chat_id, meta["ids"])
-    media = ((old if add else []) + new)[:10]
-    if len(media) >= 2:
-        media = [m for m in media if m["type"] != "animation"] or media[:1]  # GIF в альбом Telegram не берёт
-    long_text = len(caption) > 1024  # подпись к фото — до 1024 знаков: длинный текст идёт сообщением под медиа
-    body, caption = (caption, None) if long_text else ("", caption)
     try:
-        if len(media) >= 2:
-            items = [(InputMediaVideo(media=m["id"], supports_streaming=True, caption=caption if k == 0 else None)
-                      if m["type"] == "video" else InputMediaPhoto(media=m["id"], caption=caption if k == 0 else None))
-                     for k, m in enumerate(media)]
-            ids = [x.message_id for x in await bot.send_media_group(chat_id, items)]
-        elif media and media[0]["type"] == "video":
-            ids = [(await bot.send_video(chat_id, media[0]["id"], caption=caption, supports_streaming=True)).message_id]
-        elif media and media[0]["type"] == "animation":
-            ids = [(await bot.send_animation(chat_id, media[0]["id"], caption=caption)).message_id]
-        elif media:
-            ids = [(await bot.send_photo(chat_id, media[0]["id"], caption=caption)).message_id]
-        else:
+        caption, old = await _post_parts(bot, chat_id, meta["ids"])
+        media = ((old if add else []) + new)[:10]
+        if not media:
             return
-        if long_text:
-            ids.append((await bot.send_message(chat_id, body, disable_web_page_preview=True)).message_id)
+        if not add and any(m.get("spoiler") for m in old):
+            media = [{**item, "spoiler": True} for item in media]
+        ids, kind = await _send_post_media(bot, chat_id, media, caption)
     except TelegramBadRequest as exc:
         await bot.send_message(chat_id, f"❌ Не получилось: <code>{escape(_safe_err(exc)[:200])}</code>")
         return
     was_queued = await _unqueue(chat_id, first)
     extra = {k: v for k, v in meta.items() if k not in ("ids", "kind", "poll", "question", "quiz", "text_id")}
-    if long_text:
+    extra.update(_post_spoiler_flags(caption, media))
+    if kind == "text":
         extra["text_id"] = ids[-1]  # «Поправить текст» правит это сообщение, а не подпись к фото
-    await save_post(chat_id, ids, "text" if long_text else "caption", meta.get("poll") or [],
+    await save_post(chat_id, ids, kind, meta.get("poll") or [],
                     meta.get("question") or POLL_QUESTION, meta.get("quiz"), extra)
     for mid in meta["ids"] + ([kb_message] if kb_message else []):  # старый вариант поста и его кнопки
         try:
@@ -16194,50 +16247,111 @@ async def post_set_media(bot: Bot, chat_id: int, first: int, new: list[dict[str,
         reply_markup=post_keyboard(ids[0], yt=bool(meta.get("yt"))))
 
 
+async def _finish_manual_post(message: Message, state: FSMContext, markup: str,
+                              media: list[dict[str, Any]]) -> None:
+    length = _post_visible_length(markup)
+    if length > 4096:
+        await message.answer("Текст не помещается в одно сообщение. Сократи его и пришли заново.")
+        return
+    chat_id = message.chat.id
+    extra = _post_spoiler_flags(markup, media)
+    if media:
+        ids, kind = await _send_post_media(message.bot, chat_id, media, markup)
+        if kind == "text":
+            extra["text_id"] = ids[-1]
+    else:
+        preview = await message.answer(markup, parse_mode="HTML", disable_web_page_preview=True)
+        ids, kind = [preview.message_id], "text"
+    await state.clear()
+    note = ("\n⚠️ Отмечен спойлер. Пока пересылка в MAX не проверена, бот не выпустит его в общий канал."
+            if extra["text_spoiler"] or extra["media_spoiler"] else "")
+    await offer_post(message.bot, chat_id, ids, kind, what="Твой пост сохранён как черновик", extra=extra, note=note)
+
+
+_manual_album_batches: dict[tuple[int, str], list[Message]] = {}
+
+
+@router.message(PostState.manual, F.photo | F.video | F.animation)
+async def manual_post_media(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    messages = [message]
+    if message.media_group_id:
+        group = (message.chat.id, message.media_group_id)
+        if group in _manual_album_batches:
+            _manual_album_batches[group].append(message)
+            return
+        _manual_album_batches[group] = messages
+        try:
+            await asyncio.sleep(1.5)
+        finally:
+            _manual_album_batches.pop(group, None)
+        if await state.get_state() != PostState.manual.state:
+            return
+    messages.sort(key=lambda m: m.message_id)
+    data = await state.get_data()
+    media = (data.get("manual_post_media", []) + [
+        item for m in messages if (item := _post_media_info(m))
+    ])[:10]
+    await state.update_data(manual_post_media=media)
+    source = next((m for m in messages if m.caption), None)
+    if source and source.caption:
+        markup = _manual_post_markup(source.caption, source.caption_entities)
+        await _finish_manual_post(message, state, markup, media)
+    else:
+        await message.answer(f"Медиа получено: {len(media)}. Теперь пришли текст поста. Спойлер можно выделить прямо в Telegram.")
+
+
 @router.message(PostState.manual, F.text, ~F.text.startswith("/"))
 async def manual_post_text(message: Message, state: FSMContext) -> None:
     if not message.from_user or message.from_user.id not in ADMIN_IDS:
         await state.clear()
         return
-    raw = (message.text or "").strip()
-    raw = re.sub(r"\s*🎬 KinoMir360 \| YouTube( \| KinoMir360 в MAX)?\s*$", "", raw).strip()
-    if not raw:
+    markup = _manual_post_markup(message.text or "", message.entities)
+    if not markup:
         await message.answer("Пришли текст поста или нажми /cancel.")
         return
-    if len(raw) > 3800:
-        await message.answer("Текст слишком длинный. Сократи его до 3800 символов и пришли заново.")
-        return
-    await state.clear()
-    preview = await message.answer(escape(raw) + SIGNATURE, disable_web_page_preview=True)
-    await offer_post(message.bot, message.chat.id, [preview.message_id], "text",
-                     what="Твой пост сохранён как черновик")
+    data = await state.get_data()
+    await _finish_manual_post(message, state, markup, data.get("manual_post_media", []))
+
 
 @router.message(PostState.edit, F.text, ~F.text.startswith("/"))
 async def post_edit_text(message: Message, state: FSMContext) -> None:
     first = (await state.get_data()).get("post_first")
-    await state.clear()
     if not first:
+        await state.clear()
         return
     meta = await _post_meta(message.chat.id, first)
-    new_text = (message.text or "").strip()
-    if meta.get("kind") == "text" or meta.get("text_id"):
-        new_text = re.sub(r"\s*🎬 KinoMir360 \| YouTube( \| KinoMir360 в MAX)?\s*$", "", new_text).strip()
-        if len(new_text) > 3800:
-            await message.answer("Текст слишком длинный. Сократи его до 3800 символов.")
-            return
-        caption = escape(new_text) + SIGNATURE
-    else:
-        caption = post_caption(new_text)
+    is_text = meta.get("kind") == "text" or bool(meta.get("text_id"))
+    caption = _manual_post_markup(message.text or "", message.entities)
+    if not caption:
+        await message.answer("Пришли непустой текст поста или нажми /cancel.")
+        return
+    text_spoiler = _post_spoiler_flags(caption, [])["text_spoiler"]
+    if meta.get("text_spoiler") and not text_spoiler:
+        await message.answer("В старом тексте был спойлер. Отметь скрытый фрагмент в Telegram и пришли текст ещё раз. Черновик не изменён.")
+        return
+    limit = 4096 if is_text else 1024
+    if _post_visible_length(caption) > limit:
+        await message.answer(f"Текст не помещается. Сократи его до {limit} знаков вместе с подписью канала.")
+        return
+    if text_spoiler and not meta.get("text_spoiler"):
+        extra = {k: v for k, v in meta.items() if k not in ("ids", "kind", "poll", "question", "quiz", "published")}
+        extra["text_spoiler"] = True
+        await save_post(message.chat.id, meta["ids"], meta["kind"], meta.get("poll"),
+                        meta.get("question") or POLL_QUESTION, meta.get("quiz"), extra)
     try:
-        if meta["kind"] == "text":
+        if is_text:
             await message.bot.edit_message_text(caption, chat_id=message.chat.id,
-                                                message_id=meta.get("text_id") or first,
+                                                message_id=meta.get("text_id") or first, parse_mode="HTML",
                                                 disable_web_page_preview=True)
         else:
-            await message.bot.edit_message_caption(chat_id=message.chat.id, message_id=first, caption=caption)
+            await message.bot.edit_message_caption(chat_id=message.chat.id, message_id=first, caption=caption,
+                                                   parse_mode="HTML", show_caption_above_media=False)
     except TelegramBadRequest as exc:
         await message.answer(f"❌ Не получилось поправить: <code>{escape(_safe_err(exc)[:200])}</code>")
         return
+    await state.clear()
     await message.answer("✅ Текст поста обновлён.", reply_markup=post_keyboard(first, yt=bool(meta.get("yt"))))
 
 
