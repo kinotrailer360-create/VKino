@@ -21,7 +21,7 @@ def handlers():
     ns = dict(globals(), unescape=unescape, html_decoration=html_decoration, InputMediaPhoto=InputMediaPhoto,
               InputMediaVideo=InputMediaVideo, re=re, os=os, Bot=object, Any=object, FSMContext=object, SIGNATURE='\n\n🎬 <a href="https://t.me/KinoMir360">KinoMir360</a>',
               SIGN_LEN=14, ADMIN_IDS={1}, TelegramBadRequest=Exception,
-              POST_CHANNEL="@test", SpoilerPublicationHeld=type("SpoilerPublicationHeld", (RuntimeError,), {}), _publish_post_poll=AsyncMock(), offer_post=AsyncMock(), post_caption=lambda text: escape(text), _post_meta=AsyncMock(), post_keyboard=lambda *_, **kw: None)
+              POST_CHANNEL="@test", _manual_album_batches={}, PostState=SimpleNamespace(manual=SimpleNamespace(state="manual")), SpoilerPublicationHeld=type("SpoilerPublicationHeld", (RuntimeError,), {}), _publish_post_poll=AsyncMock(), offer_post=AsyncMock(), post_caption=lambda text: escape(text), _post_meta=AsyncMock(), post_keyboard=lambda *_, **kw: None)
     names = {"_manual_post_markup", "_post_spoiler_flags", "_post_visible_length", "_send_post_media", "manual_post_text", "_finish_manual_post", "post_edit_text", "_post_parts", "_publish_post", "_post_media_info"}
     nodes = []
     for node in ast.parse(SOURCE.read_text()).body:
@@ -115,3 +115,23 @@ def test_unverified_max_route_holds_spoiler_without_touching_telegram(monkeypatc
         asyncio.run(ns["_publish_post"](bot,1,10))
     bot.copy_message.assert_not_called()
     bot.copy_messages.assert_not_called()
+
+
+def test_text_immediately_after_album_waits_for_the_media():
+    ns = handlers()
+    ns["_finish_manual_post"] = AsyncMock()
+    stub = SimpleNamespace(text="Подпись", entities=[], from_user=SimpleNamespace(id=1), chat=SimpleNamespace(id=1))
+    state = SimpleNamespace(get_state=AsyncMock(return_value="manual"),
+                            get_data=AsyncMock(return_value={"manual_post_media":[{"type":"photo","id":"p"}]}))
+
+    async def scenario():
+        event=asyncio.Event()
+        ns["_manual_album_batches"][(1, "album")]=([],event)
+        task=asyncio.create_task(ns["manual_post_text"](stub,state))
+        await asyncio.sleep(0)
+        ns["_finish_manual_post"].assert_not_called()
+        event.set()
+        await task
+        assert ns["_finish_manual_post"].await_args.args[-1] == [{"type":"photo","id":"p"}]
+
+    asyncio.run(scenario())

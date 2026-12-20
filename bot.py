@@ -16268,26 +16268,10 @@ async def _finish_manual_post(message: Message, state: FSMContext, markup: str,
     await offer_post(message.bot, chat_id, ids, kind, what="Твой пост сохранён как черновик", extra=extra, note=note)
 
 
-_manual_album_batches: dict[tuple[int, str], list[Message]] = {}
+_manual_album_batches: dict[tuple[int, str], tuple[list[Message], asyncio.Event]] = {}
 
 
-@router.message(PostState.manual, F.photo | F.video | F.animation)
-async def manual_post_media(message: Message, state: FSMContext) -> None:
-    if not message.from_user or message.from_user.id not in ADMIN_IDS:
-        return
-    messages = [message]
-    if message.media_group_id:
-        group = (message.chat.id, message.media_group_id)
-        if group in _manual_album_batches:
-            _manual_album_batches[group].append(message)
-            return
-        _manual_album_batches[group] = messages
-        try:
-            await asyncio.sleep(1.5)
-        finally:
-            _manual_album_batches.pop(group, None)
-        if await state.get_state() != PostState.manual.state:
-            return
+async def _stage_manual_post_media(message: Message, state: FSMContext, messages: list[Message]) -> None:
     messages.sort(key=lambda m: m.message_id)
     data = await state.get_data()
     media = (data.get("manual_post_media", []) + [
@@ -16302,6 +16286,28 @@ async def manual_post_media(message: Message, state: FSMContext) -> None:
         await message.answer(f"Медиа получено: {len(media)}. Теперь пришли текст поста. Спойлер можно выделить прямо в Telegram.")
 
 
+@router.message(PostState.manual, F.photo | F.video | F.animation)
+async def manual_post_media(message: Message, state: FSMContext) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    if not message.media_group_id:
+        await _stage_manual_post_media(message, state, [message])
+        return
+    group = (message.chat.id, message.media_group_id)
+    if group in _manual_album_batches:
+        _manual_album_batches[group][0].append(message)
+        return
+    messages, ready = [message], asyncio.Event()
+    _manual_album_batches[group] = messages, ready
+    try:
+        await asyncio.sleep(1.5)
+        if await state.get_state() == PostState.manual.state:
+            await _stage_manual_post_media(message, state, messages)
+    finally:
+        _manual_album_batches.pop(group, None)
+        ready.set()
+
+
 @router.message(PostState.manual, F.text, ~F.text.startswith("/"))
 async def manual_post_text(message: Message, state: FSMContext) -> None:
     if not message.from_user or message.from_user.id not in ADMIN_IDS:
@@ -16311,6 +16317,12 @@ async def manual_post_text(message: Message, state: FSMContext) -> None:
     if not markup:
         await message.answer("Пришли текст поста или нажми /cancel.")
         return
+    pending = [ready for (chat_id, _), (_, ready) in _manual_album_batches.items()
+               if chat_id == message.chat.id]
+    if pending:
+        await asyncio.gather(*(ready.wait() for ready in pending))
+        if await state.get_state() != PostState.manual.state:
+            return
     data = await state.get_data()
     await _finish_manual_post(message, state, markup, data.get("manual_post_media", []))
 
