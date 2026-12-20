@@ -472,9 +472,9 @@ async def pick_films(fetch: Fetch, theme: Theme, today: date, exclude: set[int])
         series = theme.key == "weekseries"
         week = _range(today - timedelta(days=10), today)
         docs = []
-        for field in (("digital", "world", "russia") if series else ("digital",)):
+        for premiere_field in (("digital", "world", "russia") if series else ("digital",)):
             docs += await _query(fetch, isSeries=str(series).lower(), year=f"{today.year - 1}-{today.year}",
-                                 **{f"premiere.{field}": week}, **common)
+                                 **{f"premiere.{premiere_field}": week}, **common)
         docs.sort(key=lambda x: -int((x.get("votes") or {}).get("kp") or 0))
     elif theme.key == "series":
         docs = await _query(fetch, isSeries="true",
