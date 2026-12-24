@@ -186,3 +186,35 @@ def test_all_automatic_video_plan_reminders_disabled(daily_bot, monkeypatch):
     telegram.send_message.assert_not_awaited()
     day = datetime.now(daily_bot.MSK).date()
     assert daily_bot.plan_text(day, include_short=False, include_long=False)[1] is None
+
+
+def test_youtube_menu_buttons_toggle_only_automatic_videos(daily_bot, monkeypatch):
+    settings = {"auto_shorts": "off", "weekly_video": "off", "posts_auto": "on", "daily_short_offer": "old"}
+
+    async def read(key):
+        return settings.get(key)
+
+    async def save(key, value):
+        settings[key] = value
+
+    monkeypatch.setattr(daily_bot, "ADMIN_IDS", {1})
+    monkeypatch.setattr(daily_bot, "shorts_setting", read)
+    monkeypatch.setattr(daily_bot, "set_shorts_setting", save)
+    message = SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock())
+    state = SimpleNamespace()
+    buttons = [button.callback_data for row in daily_bot.shorts_menu().inline_keyboard for button in row]
+    assert "sh:auto:on" in buttons
+    assert "sh:auto:off" in buttons
+
+    async def run():
+        for enabled in (True, False):
+            mode = "on" if enabled else "off"
+            callback = SimpleNamespace(from_user=SimpleNamespace(id=1), message=message,
+                                       data=f"sh:auto:{mode}", answer=AsyncMock())
+            await daily_bot.shorts_panel(callback, state)
+            assert settings["auto_shorts"] == settings["weekly_video"] == mode
+            assert settings["posts_auto"] == "on"
+            assert ("включены ✅" if enabled else "выключены 🔕") in message.edit_text.call_args.args[0]
+        assert settings["daily_short_offer"] is None
+
+    asyncio.run(run())
