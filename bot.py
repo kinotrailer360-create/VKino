@@ -7654,14 +7654,14 @@ async def imported_plan(day: date) -> dict[str, dict[str, Any]] | None:
 
 
 def plan_text(day: date, imported: dict[str, dict[str, Any]] | None = None, *,
-              include_short: bool = True) -> tuple[str, InlineKeyboardMarkup | None]:
+              include_short: bool = True, include_long: bool = True) -> tuple[str, InlineKeyboardMarkup | None]:
     if imported is not None:
         entry = imported.get(day.isoformat())
         if not entry:
             return "📅 На этот день в контент-плане ничего нет.", None
         is_short = "narration" in entry
-        if is_short and not include_short:
-            return "Автошортсы выключены.", None
+        if (is_short and not include_short) or (not is_short and not include_long):
+            return "Автоматические видео выключены.", None
         label = "🎬 Shorts" if is_short else "🎞 Длинное видео"
         text = (f"📅 <b>По плану на {day:%d.%m}</b> (публиковать в {shorts_plan.publish_time(day)} МСК)\n"
                 f"{label}: <b>{escape(entry['title'])}</b>")
@@ -7670,7 +7670,8 @@ def plan_text(day: date, imported: dict[str, dict[str, Any]] | None = None, *,
         if is_short:
             rows.insert(0, [_btn("🎬 Собрать по готовому сценарию", f"pl:go:{when}")])
         return text, InlineKeyboardMarkup(inline_keyboard=rows)
-    item, long_video = shorts_plan.today(day) if include_short else None, shorts_plan.long_today(day)
+    item = shorts_plan.today(day) if include_short else None
+    long_video = shorts_plan.long_today(day) if include_long else None
     if not item and not long_video:
         return "📅 На сегодня в контент-плане ничего нет.", None
     rows, lines = [], [f"📅 <b>По плану на {day:%d.%m}</b> (публиковать в {shorts_plan.publish_time(day)} МСК):"]
@@ -7698,7 +7699,11 @@ async def plan_reminder(bot: Bot) -> None:
     now = datetime.now(MSK)
     if now.hour < PLAN_HOUR or await shorts_setting("plan_last") == now.date().isoformat():
         return
-    text, kb = plan_text(now.date(), await imported_plan(now.date()), include_short=await auto_shorts_enabled())
+    short_on = await auto_shorts_enabled()
+    long_on = await shorts_setting("weekly_video") != "off"
+    if not short_on and not long_on:
+        return
+    text, kb = plan_text(now.date(), await imported_plan(now.date()), include_short=short_on, include_long=long_on)
     await set_shorts_setting("plan_last", now.date().isoformat())
     if kb is None:
         return
