@@ -73,8 +73,21 @@ async def new_indices(candidates, feed, ask):
     if not feed:
         raise FeedUnavailable("История публикаций пуста — сверка невозможна")
     remaining = list(range(len(candidates)))
-    for start in range(0, len(feed), 20):
-        rows = [{"url":p["url"], "text":compact(p["text"], 500)} for p in feed[start:start+20]]
+    batches, rows, size = [], [], 0
+    for p in feed:
+        full = re.sub(r"\s+", " ", str(p["text"])).strip()
+        for start in range(0, len(full), 850):
+            segment = full[start:start+1000]  # 150-character overlap preserves boundary facts
+            row = {"url":p["url"], "text":segment}
+            weight = len(json.dumps(row, ensure_ascii=False))
+            if rows and (len(rows) >= 20 or size + weight > 9000):
+                batches.append(rows)
+                rows, size = [], 0
+            rows.append(row)
+            size += weight
+    if rows:
+        batches.append(rows)
+    for rows in batches:
         # Include the whole post within bounded batches, rather than silently truncating the feed.
         keep = []
         for offset in range(0, len(remaining), 3):
