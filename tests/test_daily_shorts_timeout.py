@@ -66,7 +66,7 @@ def test_daily_short_reports_phase_when_its_deadline_expires(daily_bot, monkeypa
 
 @pytest.mark.parametrize("approve", [True, False])
 def test_scheduled_short_waits_for_one_decision(daily_bot, monkeypatch, approve):
-    settings = {}
+    settings = {"auto_shorts": "on"}
     scheduled = AsyncMock()
     telegram = SimpleNamespace(send_message=AsyncMock())
     message = SimpleNamespace(answer=AsyncMock())
@@ -134,3 +134,33 @@ def test_approved_theme_does_not_render_another_genre(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="онлайн|online"):
         asyncio.run(daily.make_daily_short(AsyncMock(), tmp_path, "online", strict_theme=True))
     pick.assert_awaited_once()
+
+
+def test_auto_shorts_disabled_by_default_preserves_manual_requests(daily_bot):
+    telegram = SimpleNamespace(send_message=AsyncMock())
+    now = datetime.now(daily_bot.MSK).replace(hour=12)
+    day = now.date().isoformat()
+
+    async def run():
+        await daily_bot.offer_daily_short(telegram, now)
+        await daily_bot.plan_reminder(telegram)
+        assert await daily_bot.claim_daily_short(day) is None
+        assert await daily_bot.claim_daily_short(day, required=False) == ""
+
+    asyncio.run(run())
+    telegram.send_message.assert_not_awaited()
+
+
+def test_plan_can_hide_only_automatic_shorts(daily_bot, monkeypatch):
+    from shorts import plan
+
+    day = datetime.now(daily_bot.MSK).date()
+    monkeypatch.setattr(plan, "today", lambda _: ("news", "Short topic"))
+    monkeypatch.setattr(plan, "long_today", lambda _: "Long topic")
+    monkeypatch.setattr(plan, "script", lambda _: None)
+    text, keyboard = daily_bot.plan_text(day, include_short=False)
+    assert "Long topic" in text
+    assert "Short topic" not in text
+    assert keyboard is not None
+    assert daily_bot.plan_text(day, {day.isoformat(): {"title": "Short", "narration": "Text"}},
+                               include_short=False)[1] is None
