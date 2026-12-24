@@ -37,6 +37,12 @@ class FeedGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Вышел первый тизер Асоки", prompt)
         self.assertIn("Ahsoka first teaser released", prompt)
 
+    async def test_exact_repeat_needs_no_ai(self):
+        feed = [{"text":"Новый постер «Асоки»!", "url":"https://t.me/KinoMir360/5"}]
+        ask = AsyncMock(side_effect=AssertionError("not needed"))
+        self.assertEqual(await feed_guard.new_indices(["НОВЫЙ ПОСТЕР АСОКИ"], feed, ask), [])
+        ask.assert_not_awaited()
+
     async def test_missing_verdict_fails_closed(self):
         feed = [{"text":"Часть 3 Дюны получила A-", "url":"https://t.me/KinoMir360/1"}]
         for verdict in [None, {"decisions":[]}, {"decisions":[{"id":1,"status":"new"},{"id":1,"status":"new"}]}]:
