@@ -44,7 +44,7 @@ class FeedGuardTests(unittest.IsolatedAsyncioTestCase):
                 await feed_guard.new_indices(["Рейтинг Дюны", "Новость 2"], feed, AsyncMock(return_value=verdict))
 
     async def test_batches_cover_older_posts(self):
-        feed = [{"text":str(i)+" x"*1000, "url":f"https://t.me/KinoMir360/{i}"} for i in range(45)]
+        feed = [{"text":str(i)+" x"*200, "url":f"https://t.me/KinoMir360/{i}"} for i in range(25)]
         ask = AsyncMock(side_effect=[{"decisions":[{"id":1,"status":"new"}]}, {"decisions":[{"id":1,"status":"duplicate"}]}])
         self.assertEqual(await feed_guard.new_indices(["Повтор из старой страницы"], feed, ask), [])
         self.assertEqual(ask.await_count, 2)
