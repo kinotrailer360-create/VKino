@@ -2,7 +2,6 @@
 import ast
 import asyncio
 import random
-import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,7 +38,7 @@ class QuizIntegrationTest(unittest.TestCase):
         self.src, self.policy = src, quiz_frame
 
     def test_foreign_only_default(self):
-        ns, images = helpers(self.src, self.policy, Image.new("RGB",(1280,720)))
+        ns, _ = helpers(self.src, self.policy, Image.new("RGB",(1280,720)))
         self.assertEqual(asyncio.run(ns["_quiz_from_kp"](set(), Path("/tmp")))[1], "Зарубежный")
 
     def test_no_poster_fallback(self):
