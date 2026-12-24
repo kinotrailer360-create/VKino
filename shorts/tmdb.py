@@ -480,7 +480,8 @@ async def popular_pool(key: str, page: int = 1) -> list[dict[str, Any]]:
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
         data = await _get(session, key, "/discover/movie", language="ru-RU", sort_by="vote_count.desc",
                           page=page, **{"vote_average.gte": 7, "vote_count.gte": 3000})
-    return [{**_movie_row(r), "genres": list(r.get("genre_ids") or [])}
+    return [{**_movie_row(r), "genres": list(r.get("genre_ids") or []),
+             "original_language": r.get("original_language"), "origin_country": r.get("origin_country") or []}
             for r in data.get("results") or [] if r.get("id") and r.get("backdrop_path")]
 
 

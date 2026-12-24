@@ -80,6 +80,7 @@ from shorts import news as shorts_news
 from shorts import fastnews as shorts_fast
 from shorts import hype as shorts_hype
 from shorts import feed_guard as shorts_feed_guard
+from shorts import quiz_frame as shorts_quiz_frame
 from shorts import teaser as shorts_teaser
 from shorts import rt as shorts_rt
 from shorts import weekly as shorts_weekly
@@ -13255,55 +13256,93 @@ async def _frames(film: dict[str, Any], work: Path, n: int, prefix: str) -> list
     return out
 
 
-async def _quiz_from_kp(used: set[str], work: Path) -> tuple[str, str, Image.Image, list[str]] | None:
-    """Викторина из известных фильмов Кинопоиска: (id для истории, название, кадр, 3 других названия)."""
+async def _quiz_frame(frames: list[Image.Image], title: str) -> Image.Image | None:
+    return await shorts_quiz_frame.choose(GEMINI_API_KEY, frames, title)
+
+
+async def _quiz_source_frames(movie_id: int, work: Path) -> list[Image.Image]:
+    urls = await shorts_quiz_frame.source_urls(kp, movie_id)
+    frames = []
+    for k, url in enumerate(random.sample(urls, min(4, len(urls)))):
+        image = await _image(url, work, f"q{movie_id}_{k}_")
+        if image:
+            frames.append(image)
+    return frames
+
+
+async def _quiz_from_kp(used: set[str], work: Path, domestic: bool = False) -> tuple[str, str, Image.Image, list[str]] | None:
+    """Киновикторина: только проверенные кадры, без рекламных обложек."""
     try:
         films = await _popular_films()
     except Exception:  # noqa: BLE001
         logging.exception("Quiz: kinopoisk list failed")
         return None
-    for pick in [f for f in films if str(f["id"]) not in used][:6]:
+    candidates = [f for f in films if str(f["id"]) not in used
+                  and shorts_quiz_frame.is_domestic(f) is domestic]
+    for pick in candidates[:6]:
         try:
-            film = await kp._get(f"/movie/{pick['id']}")  # полная карточка — с id TMDB/IMDb, кадр точно из него
-            frames = await _frames(film, work, 1, "q")
+            film = await kp._get(f"/movie/{pick['id']}")
+            if shorts_quiz_frame.is_domestic(film) is not domestic:
+                continue
+            frames = await _quiz_source_frames(int(pick["id"]), work)
         except Exception:  # noqa: BLE001
             logging.exception("Quiz: film %s failed", pick.get("id"))
             continue
         if not frames:
             continue
+        # The gallery is associated by film ID but titleless backdrops may be art.
+        title = shorts_daily._title(film)
+        frame = await _quiz_frame(frames, title)
+        if frame is None:
+            continue
         genres = set(shorts_daily._genres(film))
-        others = sorted((f for f in films if f["id"] != film["id"]),
-                        key=lambda f: -len(genres & set(shorts_daily._genres(f))))[:3]
-        if len(others) == 3:
-            return str(film["id"]), shorts_daily._title(film), frames[0], [shorts_daily._title(f) for f in others]
-    logging.warning("Quiz: kinopoisk gave %d films, none with a TMDB frame", len(films))
+        others = sorted((f for f in films if f["id"] != film["id"] and shorts_daily._title(f) != title),
+                        key=lambda f: (shorts_quiz_frame.is_domestic(f) is not domestic,
+                                       -len(genres & set(shorts_daily._genres(f)))))
+        names = list(dict.fromkeys(shorts_daily._title(f) for f in others if shorts_daily._title(f)))[:3]
+        if len(names) == 3:
+            return str(film["id"]), title, frame, names
+    logging.warning("Quiz: kinopoisk gave %d films, no verified scene", len(films))
     return None
 
 
 async def _quiz_from_tmdb(used: set[str], work: Path) -> tuple[str, str, Image.Image, list[str]] | None:
-    """Запас: известные фильмы TMDB (рейтинг 7+, тысячи голосов), кадр без надписей — с TMDB."""
+    """Запас: зарубежные фильмы TMDB; проверяем кадры, не только метаданные."""
     try:
         pool = await shorts_daily.tmdb.popular_pool(TMDB_API_KEY, random.randint(1, 15))
     except Exception:  # noqa: BLE001
         logging.exception("Quiz: tmdb pool failed")
         return None
     random.shuffle(pool)
-    for row in [r for r in pool if f"t{r['id']}" not in used][:6]:
+    for row in [r for r in pool if f"t{r['id']}" not in used
+                and shorts_quiz_frame.is_domestic(r) is False][:6]:
         try:
-            urls = await shorts_daily.tmdb.backdrops(TMDB_API_KEY, "movie", row["id"], 4)
-            img = await _image(random.choice(urls), work, "qt") if urls else None
+            # TMDB's catalogue is a useful reserve, but its backdrops are not
+            # reliable stills. Resolve a film with an exact external ID first.
+            linked = await kp._get("/movie", limit=3, **{"externalId.tmdb": str(row["id"])})
+            match = next((f for f in linked.get("docs") or []
+                          if str((f.get("externalId") or {}).get("tmdb")) == str(row["id"])
+                          and f.get("id") and str(f["id"]) not in used
+                          and shorts_quiz_frame.is_domestic(f) is False), None)
+            if not match:
+                continue
+            frames = await _quiz_source_frames(int(match["id"]), work)
         except Exception:  # noqa: BLE001
             logging.exception("Quiz: tmdb film %s failed", row.get("id"))
             continue
-        if not img:
+        if not frames:
+            continue
+        img = await _quiz_frame(frames, row["title"])
+        if img is None:
             continue
         genres = set(row["genres"])
         others = sorted((r for r in pool if r["id"] != row["id"] and r["title"] != row["title"]),
-                        key=lambda r: -len(genres & set(r["genres"])))[:3]
-        if len(others) == 3:
-            return f"t{row['id']}", row["title"], img, [r["title"] for r in others]
+                        key=lambda r: (shorts_quiz_frame.is_domestic(r) is not False,
+                                       -len(genres & set(r["genres"]))))
+        names = list(dict.fromkeys(r["title"] for r in others if r["title"]))[:3]
+        if len(names) == 3:
+            return str(match["id"]), row["title"], img, names
     return None
-
 
 async def make_quiz_post(bot: Bot, chat_id: int) -> None:
     """«Угадай фильм по кадру»: кадр без надписей и викторина Telegram из 4 вариантов."""
@@ -13312,11 +13351,15 @@ async def make_quiz_post(bot: Bot, chat_id: int) -> None:
     work = SHORTS_DIR / f"quiz_{time.time_ns()}"
     work.mkdir(parents=True, exist_ok=True)
     try:
-        picked = await _quiz_from_kp(used, work)
-        if not picked:  # Кинопоиск не ответил (лимит запросов) или у фильмов нет кадров — берём фильмы TMDB
+        # Один редкий отечественный раунд; при отсутствии проверенного кадра
+        # возвращаемся к зарубежным, но не наоборот.
+        picked = await _quiz_from_kp(used, work, domestic=True) if shorts_quiz_frame.domestic_slot(random.random()) else None
+        if not picked:
+            picked = await _quiz_from_kp(used, work)
+        if not picked:
             picked = await _quiz_from_tmdb(used, work)
         if not picked:
-            raise RuntimeError("не нашлось кадра для викторины: Кинопоиск и TMDB не дали фильмов с кадрами "
+            raise RuntimeError("не нашлось проверенного кадра для викторины: обложки исключены "
                                "(лимит запросов или нет связи) — попробуй через пару минут")
         film_id, title, frame, others = picked
         names = [title[:100], *[o[:100] for o in others]]
