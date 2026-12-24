@@ -64,3 +64,20 @@ def test_telegram_week_draft_works_with_one_film_without_poster_or_ai(monkeypatc
     messenger.send_photo.assert_not_awaited()
     ai.assert_not_awaited()
     assert offer.await_args.args[2:5] == ([1234], "text", "pt:l:week")
+
+
+def test_week_premieres_use_readable_title_or_skip_unlocalized_record(monkeypatch):
+    async def kinopoisk(path, **params):
+        return {"docs": [
+            {"id": 1, "name": "किंग", "enName": "किंग", "alternativeName": "किंग", "premiere": {"russia": "2026-12-24"}},
+            {"id": 2, "name": "日本語", "enName": "English Title", "premiere": {"russia": "2026-12-24"}},
+            {"id": 3, "name": "Début", "alternativeName": "Дебют", "premiere": {"russia": "2026-12-24"}},
+        ]}
+
+    monkeypatch.setattr(tmdb, "russian_theatrical_releases", AsyncMock(return_value=[
+        {"id": "tmdb:movie:1145110", "name": "किंग", "enName": "किंग", "alternativeName": "किंग",
+         "premiere": {"russia": "2026-12-24"}},
+        {"id": "tmdb:movie:999", "name": "Название 2", "premiere": {"russia": "2026-12-24"}},
+    ]))
+    _, _, films = asyncio.run(daily.telegram_week_premieres(kinopoisk, "key", date(2026, 12, 24)))
+    assert [daily._title(film) for film in films] == ["English Title", "Дебют", "Название 2"]

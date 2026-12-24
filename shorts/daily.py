@@ -14,6 +14,7 @@ import re
 import shutil
 import sys
 import tempfile
+import unicodedata
 import wave
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -387,6 +388,21 @@ def _one_season(doc: dict[str, Any]) -> bool:
     return bool(years.get("start")) and years.get("start") == years.get("end")
 
 
+def _week_card_title(item: dict[str, Any]) -> str:
+    """Prefer a Russian title, otherwise a readable Latin title. Don't draw missing glyphs."""
+    options = []
+    for key in ("name", "alternativeName", "enName"):
+        title = unicodedata.normalize("NFC", str(item.get(key) or "")).strip()
+        if not title or not any(ch.isalpha() or ch.isdecimal() for ch in title):
+            continue
+        if any((ch.isalpha() or unicodedata.category(ch).startswith("M"))
+               and not unicodedata.name(ch, "").startswith(("LATIN ", "CYRILLIC "))
+               for ch in title):
+            continue
+        options.append(title)
+    return next((title for title in options if re.search(r"[А-Яа-яЁё]", title)), options[0] if options else "")
+
+
 async def telegram_week_premieres(fetch: Fetch, tmdb_key: str, today: date,
                                  limit: int = 5) -> tuple[date, date, list[dict[str, Any]]]:
     """Russian cinema openings for the current calendar week. Artwork is optional."""
@@ -400,8 +416,12 @@ async def telegram_week_premieres(fetch: Fetch, tmdb_key: str, today: date,
     seen_tmdb = set()
 
     def add(film: dict[str, Any]) -> None:
-        if not film.get("id") or film.get("isSeries") or not _title(film):
+        title = _week_card_title(film)
+        if not film.get("id") or film.get("isSeries") or not title:
             return
+        # The same title is used in the caption and on the artwork. Never let a
+        # source's unlocalized script overwrite the usable title of this record.
+        film = {**film, "name": title}
         raw = (film.get("premiere") or {}).get("russia")
         try:
             release = date.fromisoformat(str(raw or "")[:10])
