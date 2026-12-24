@@ -7325,6 +7325,21 @@ async def auto_shorts_enabled() -> bool:
     return await shorts_setting("auto_shorts") == "on"
 
 
+async def set_automatic_video(enabled: bool) -> None:
+    mode = "on" if enabled else "off"
+    await set_shorts_setting("auto_shorts", mode)
+    await set_shorts_setting("weekly_video", mode)
+    if not enabled:
+        await set_shorts_setting("daily_short_offer", None)
+
+
+async def automatic_video_status() -> str:
+    short_on = await auto_shorts_enabled()
+    long_on = await shorts_setting("weekly_video") != "off"
+    return ("Автошортсы: " + ("включены ✅" if short_on else "выключены 🔕")
+            + "\nАвтовыпуски: " + ("включены ✅" if long_on else "выключены 🔕"))
+
+
 async def load_pronunciations() -> dict[str, str]:
     raw = await shorts_setting("pronounce")
     try:
@@ -9117,7 +9132,8 @@ def shorts_menu() -> InlineKeyboardMarkup:
     """YouTube и видео — по разделам, как посты: не один длинный список кнопок."""
     rows = [[_btn(f"{HOLIDAYS[k][0]}: шортс к празднику", f"sh:hol:{k}")]
             for k in holidays_now(datetime.now(MSK).date())]
-    rows += [[_btn("🎬 Шортс: тема дня", "sh:go:"), _btn("🎞 Выпуск «Новости кино»", "pt:wv")],
+    rows += [[_btn("🔔 Включить автовидео", "sh:auto:on"), _btn("🔕 Выключить автовидео", "sh:auto:off")],
+             [_btn("🎬 Шортс: тема дня", "sh:go:"), _btn("🎞 Выпуск «Новости кино»", "pt:wv")],
              [_btn("✂️ Перемонтировать своё видео", "sh:remix")],
              [_btn("🎙 Озвучка", "pt:nar"), _btn("🎵 Создать музыку", "sh:musicgen")]]
     rows += [[_btn(SHORTS_SECTIONS[k][0] + " ▸", f"sh:sec:{k}")] for k in ("shorts", "long", "own", "facts")]
@@ -9412,8 +9428,8 @@ async def voice_preview_action(message: Message, voice_id: str) -> None:
 
 SHORTS_MENU_TEXT = (
     "▶️ <b>YouTube и видео KinoMir360</b>\n\n"
-    "Выбери раздел. Ролик приходит сюда вместе с SEO для YouTube и TikTok; шортс дня — сам в 8:00 по Москве, "
-    "выпуск «Новости кино» — по средам и воскресеньям. Посты в Telegram — в админке, «📢 Telegram-канал»."
+    "Выбери раздел. Ручная сборка доступна всегда. Автовидео можно включить или выключить кнопками. "
+    "Посты в Telegram — в админке, «📢 Telegram-канал»."
 )
 
 SHORTS_ASKS = {
@@ -9450,7 +9466,7 @@ async def shorts_panel_command(
     ):
         return
     await state.clear()
-    await message.answer(SHORTS_MENU_TEXT, reply_markup=shorts_menu())
+    await message.answer(SHORTS_MENU_TEXT + "\n\n" + await automatic_video_status(), reply_markup=shorts_menu())
 
 
 @router.callback_query(F.data.startswith("sh:"))
@@ -9473,7 +9489,10 @@ async def shorts_panel(
 
     if data == "sh:menu":
         await state.clear()
-        await show(SHORTS_MENU_TEXT, shorts_menu())
+        await show(SHORTS_MENU_TEXT + "\n\n" + await automatic_video_status(), shorts_menu())
+    elif data in {"sh:auto:on", "sh:auto:off"}:
+        await set_automatic_video(data == "sh:auto:on")
+        await show(SHORTS_MENU_TEXT + "\n\n" + await automatic_video_status(), shorts_menu())
     elif data == "sh:remix:done":
         await remix_done(message, state)
     elif data == "sh:remix":
