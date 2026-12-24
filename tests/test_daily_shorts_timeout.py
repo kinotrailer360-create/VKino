@@ -136,7 +136,13 @@ def test_approved_theme_does_not_render_another_genre(tmp_path, monkeypatch):
     pick.assert_awaited_once()
 
 
-def test_auto_shorts_disabled_by_default_preserves_manual_requests(daily_bot):
+def test_auto_shorts_disabled_by_default_preserves_manual_requests(daily_bot, monkeypatch):
+    from shorts import plan
+
+    monkeypatch.setattr(daily_bot, "PLAN_HOUR", 0)
+    monkeypatch.setattr(daily_bot, "imported_plan", AsyncMock(return_value=None))
+    monkeypatch.setattr(plan, "today", lambda _: ("news", "Short topic"))
+    monkeypatch.setattr(plan, "long_today", lambda _: None)
     telegram = SimpleNamespace(send_message=AsyncMock())
     now = datetime.now(daily_bot.MSK).replace(hour=12)
     day = now.date().isoformat()
