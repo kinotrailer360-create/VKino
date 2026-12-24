@@ -723,7 +723,7 @@ async def deliver_news_card(send, preview, store, owner, card, *, allow_handoff=
     return token
 
 
-def build_router(admin_ids, data_dir, validate_script, handoff, busy, *, news_preview=None, news_handoff=None, news_photo=None):
+def build_router(admin_ids, data_dir, validate_script, handoff, busy, *, news_preview=None, news_handoff=None, news_photo=None, news_filter=None):
     router = Router(name="openwebui_ai_studio")
     owner = sole_owner(admin_ids, os.getenv("OPEN_WEBUI_TELEGRAM_OWNER_ID", "").strip())
     store = StudioStore(data_dir / "ai_studio.sqlite3")
@@ -808,6 +808,11 @@ def build_router(admin_ids, data_dir, validate_script, handoff, busy, *, news_pr
                 if mode == "news" and not fresh and studio_news.is_discovery(question):
                     result, label = await client.discover(store.provider(owner), question, rules=store.preferences_for(owner, mode))
                     cards = result["cards"]
+                    if cards and news_filter is not None:
+                        cards = await news_filter(cards)
+                        if not cards:
+                            await status.edit_text("Новых неповторяющихся новостей не нашёл: сверил с лентой канала.", parse_mode=None)
+                            return
                     if not cards:
                         await status.edit_text("Не удалось собрать готовые посты с привязанными датированными источниками. Попробуй уточнить запрос.", parse_mode=None)
                         return
