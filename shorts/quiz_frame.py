@@ -35,6 +35,75 @@ def domestic_slot(roll: float) -> bool:
     return roll < 0.15
 
 
+async def catalog_pool(fetch: Any, used: set[str], domestic: bool) -> list[dict[str, Any]]:
+    """Cursor pagination: page=N repeats page one in v1.5."""
+    params = {"limit": 40, "sortField": "votes.kp", "sortType": "-1",
+              "notNullFields": "name", "isSeries": "false",
+              "rating.kp": "7-10", "votes.kp": "150000-100000000"}
+    films: dict[str, dict[str, Any]] = {}
+    seen_cursors: set[str] = set()
+    for _ in range(5):
+        try:
+            data = await fetch("/movie", **params)
+        except Exception as exc:
+            log.info("Quiz: catalogue unavailable (%s)", type(exc).__name__)
+            break
+        for film in data.get("docs") or []:
+            if film.get("id") and film.get("name"):
+                films.setdefault(str(film["id"]), film)
+        fresh = sum(mid not in used and is_domestic(film) is domestic for mid, film in films.items())
+        if fresh >= 8:
+            break
+        cursor = data.get("next")
+        if not cursor or cursor in seen_cursors or data.get("hasNext") is False:
+            break
+        seen_cursors.add(cursor)
+        params["next"] = cursor
+    log.info("Quiz: cursor catalogue %s films, %s unused of preferred origin", len(films),
+             sum(mid not in used and is_domestic(film) is domestic for mid, film in films.items()))
+    return list(films.values())
+
+
+async def resolve_tmdb(kp: Any, row: dict[str, Any], used: set[str], imdb_lookup: Any) -> dict[str, Any] | None:
+    """Resolve the same work by external ID, including when KP list omits the ID."""
+    tmdb_id = str(row["id"])
+    try:
+        linked = await kp._get("/movie", limit=3, **{"externalId.tmdb": tmdb_id})
+        for candidate in linked.get("docs") or []:
+            mid = candidate.get("id")
+            if not mid or str(mid) in used:
+                continue
+            # The compact v1.5 list intentionally omits externalId.
+            if not (candidate.get("externalId") or {}).get("tmdb") or is_domestic(candidate) is None:
+                candidate = await kp._get(f"/movie/{mid}")
+            if (str((candidate.get("externalId") or {}).get("tmdb")) == tmdb_id
+                    and str(candidate.get("id")) == str(mid) and is_domestic(candidate) is False):
+                return candidate
+    except Exception as exc:
+        log.info("Quiz: primary exact mapping unavailable (%s)", type(exc).__name__)
+
+    # Independent provider has its own quota and supports exact IMDb filtering.
+    alternate = getattr(kp, "unofficial", None)
+    if not alternate:
+        return None
+    try:
+        imdb = await imdb_lookup(int(tmdb_id))
+        if not isinstance(imdb, str) or not imdb.startswith("tt") or not imdb[2:].isdigit():
+            return None
+        found = await alternate._fetch("/v2.2/films", imdbId=imdb, page=1)
+        for hit in (found.get("items") or [])[:3]:
+            mid = hit.get("kinopoiskId")
+            if not mid or str(mid) in used:
+                continue
+            film = await alternate.get(f"/movie/{mid}", {})
+            if (film and str(film.get("id")) == str(mid)
+                    and (film.get("externalId") or {}).get("imdb") == imdb and is_domestic(film) is False):
+                return film
+    except Exception as exc:
+        log.info("Quiz: alternate exact mapping unavailable (%s)", type(exc).__name__)
+    return None
+
+
 def typed_urls(data: dict[str, Any], movie_id: int, kind: str) -> list[str]:
     result = []
     for row in data.get("docs") or []:
