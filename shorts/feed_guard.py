@@ -72,7 +72,14 @@ async def new_indices(candidates, feed, ask):
         return []
     if not feed:
         raise FeedUnavailable("История публикаций пуста — сверка невозможна")
-    remaining = list(range(len(candidates)))
+    def normalized(text):
+        return " ".join(re.findall(r"[\w]+", str(text).casefold().replace("ё", "е")))
+
+    published = {normalized(p["text"]) for p in feed}
+    remaining = [i for i, candidate in enumerate(candidates)
+                 if normalized(candidate) and normalized(candidate) not in published]
+    if not remaining:
+        return []
     batches, rows, size = [], [], 0
     for p in feed:
         full = re.sub(r"\s+", " ", str(p["text"])).strip()
