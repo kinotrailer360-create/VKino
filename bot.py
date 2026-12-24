@@ -20024,7 +20024,7 @@ async def growth_loop(bot: Bot) -> None:
             if time.time() - last_yt > YT_EVERY and 8 <= datetime.now(POST_TZ).hour < 23:
                 last_yt = time.time()
                 try:
-                    await asyncio.wait_for(yt_trailers_watch(bot), 120)
+                    await asyncio.wait_for(yt_trailers_watch(bot), 300)  # проверяем опубликованную ленту пакетами
                 except Exception:  # noqa: BLE001
                     logging.exception("YouTube trailers watch failed")
             if time.time() - last_alerts > 3 * 3600:
