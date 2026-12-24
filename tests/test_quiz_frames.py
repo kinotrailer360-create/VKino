@@ -1,7 +1,6 @@
 """Regression tests for the channel's Guess the Film quiz."""
 import ast
 import asyncio
-import random
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,11 +18,12 @@ def helpers(source, picks, validator):
         return {"id":i, "name":name, "countries":[{"name":country}], "genres":[{"name":"драма"}]}
     films = [film(1,"Российский","Россия"), film(2,"Зарубежный","США"),
              film(3,"Другой","США"), film(4,"Третий","Франция"), film(5,"Четвёртый","Канада")]
-    ns = dict(Any=Any, Path=Path, Image=Image, random=random, logging=__import__("logging"),
+    ns = dict(Any=Any, Path=Path, Image=Image, random=SimpleNamespace(shuffle=lambda rows: None), logging=__import__("logging"),
               _popular_films=AsyncMock(return_value=films), kp=SimpleNamespace(_get=AsyncMock(side_effect=lambda path: films[int(path.rsplit("/", 1)[1])-1])),
               _frames=AsyncMock(return_value=images), _quiz_source_frames=AsyncMock(return_value=images), _quiz_frame=AsyncMock(return_value=validator),
               shorts_daily=SimpleNamespace(_genres=lambda x:["драма"], _title=lambda x:x["name"]),
-              shorts_quiz_frame=picks, GEMINI_API_KEY="")
+              shorts_quiz_frame=SimpleNamespace(is_domestic=picks.is_domestic,
+                      catalog_pool=AsyncMock(return_value=films)), GEMINI_API_KEY="")
     exec(compile(ast.Module(body=nodes,type_ignores=[]), "<quiz>", "exec"), ns)
     return ns, images
 
