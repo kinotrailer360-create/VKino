@@ -7320,6 +7320,26 @@ async def set_shorts_setting(key: str, value: str | None) -> None:
     )
 
 
+async def auto_shorts_enabled() -> bool:
+    """Scheduled Shorts are opt-in; manual creation always stays available."""
+    return await shorts_setting("auto_shorts") == "on"
+
+
+async def set_automatic_video(enabled: bool) -> None:
+    mode = "on" if enabled else "off"
+    await set_shorts_setting("auto_shorts", mode)
+    await set_shorts_setting("weekly_video", mode)
+    if not enabled:
+        await set_shorts_setting("daily_short_offer", None)
+
+
+async def automatic_video_status() -> str:
+    short_on = await auto_shorts_enabled()
+    long_on = await shorts_setting("weekly_video") != "off"
+    return ("Автошортсы: " + ("включены ✅" if short_on else "выключены 🔕")
+            + "\nАвтовыпуски: " + ("включены ✅" if long_on else "выключены 🔕"))
+
+
 async def load_pronunciations() -> dict[str, str]:
     raw = await shorts_setting("pronounce")
     try:
@@ -7648,12 +7668,15 @@ async def imported_plan(day: date) -> dict[str, dict[str, Any]] | None:
     return json.loads(raw) if raw else None
 
 
-def plan_text(day: date, imported: dict[str, dict[str, Any]] | None = None) -> tuple[str, InlineKeyboardMarkup | None]:
+def plan_text(day: date, imported: dict[str, dict[str, Any]] | None = None, *,
+              include_short: bool = True, include_long: bool = True) -> tuple[str, InlineKeyboardMarkup | None]:
     if imported is not None:
         entry = imported.get(day.isoformat())
         if not entry:
             return "📅 На этот день в контент-плане ничего нет.", None
         is_short = "narration" in entry
+        if (is_short and not include_short) or (not is_short and not include_long):
+            return "Автоматические видео выключены.", None
         label = "🎬 Shorts" if is_short else "🎞 Длинное видео"
         text = (f"📅 <b>По плану на {day:%d.%m}</b> (публиковать в {shorts_plan.publish_time(day)} МСК)\n"
                 f"{label}: <b>{escape(entry['title'])}</b>")
@@ -7662,7 +7685,8 @@ def plan_text(day: date, imported: dict[str, dict[str, Any]] | None = None) -> t
         if is_short:
             rows.insert(0, [_btn("🎬 Собрать по готовому сценарию", f"pl:go:{when}")])
         return text, InlineKeyboardMarkup(inline_keyboard=rows)
-    item, long_video = shorts_plan.today(day), shorts_plan.long_today(day)
+    item = shorts_plan.today(day) if include_short else None
+    long_video = shorts_plan.long_today(day) if include_long else None
     if not item and not long_video:
         return "📅 На сегодня в контент-плане ничего нет.", None
     rows, lines = [], [f"📅 <b>По плану на {day:%d.%m}</b> (публиковать в {shorts_plan.publish_time(day)} МСК):"]
@@ -7690,7 +7714,11 @@ async def plan_reminder(bot: Bot) -> None:
     now = datetime.now(MSK)
     if now.hour < PLAN_HOUR or await shorts_setting("plan_last") == now.date().isoformat():
         return
-    text, kb = plan_text(now.date(), await imported_plan(now.date()))
+    short_on = await auto_shorts_enabled()
+    long_on = await shorts_setting("weekly_video") != "off"
+    if not short_on and not long_on:
+        return
+    text, kb = plan_text(now.date(), await imported_plan(now.date()), include_short=short_on, include_long=long_on)
     await set_shorts_setting("plan_last", now.date().isoformat())
     if kb is None:
         return
@@ -7950,6 +7978,8 @@ DAILY_SHORT_BUILD = re.compile(r"^собери\s+(?:мне\s+)?(?:(?:shorts|шо
 
 
 async def offer_daily_short(bot: Bot, now: datetime) -> None:
+    if not await auto_shorts_enabled():
+        return
     day = now.date().isoformat()
     if now.hour < SHORTS_HOUR or await shorts_setting("daily_last_run") == day or not ADMIN_IDS:
         return
@@ -7981,6 +8011,8 @@ async def offer_daily_short(bot: Bot, now: datetime) -> None:
 
 
 async def claim_daily_short(day: str, *, required: bool = True) -> str | None:
+    if not await auto_shorts_enabled():
+        return None if required else ""
     if day != datetime.now(MSK).date().isoformat():
         return None
     offer = await shorts_setting("daily_short_offer")
@@ -7990,6 +8022,22 @@ async def claim_daily_short(day: str, *, required: bool = True) -> str | None:
                                   "WHERE key = 'daily_short_offer' AND value = $1 RETURNING value",
                                   offer, f"{day}|")
     return offer.partition("|")[2] if claimed else None
+
+
+@daily_short_router.message(Command("autoshorts"))
+async def auto_shorts_command(message: Message) -> None:
+    if not message.from_user or message.from_user.id not in ADMIN_IDS:
+        return
+    arg = (message.text or "").partition(" ")[2].strip().lower()
+    if arg in {"on", "off"}:
+        await set_shorts_setting("auto_shorts", arg)
+        if arg == "off":
+            await set_shorts_setting("daily_short_offer", None)
+    enabled = await auto_shorts_enabled()
+    await message.answer(
+        "Автошортсы " + ("включены." if enabled else "выключены. Ручная сборка доступна.")
+        + "\nКоманды: /autoshorts on, /autoshorts off, /autoshorts status."
+    )
 
 
 async def daily_short_choice(message: Message, day: str, approve: bool) -> None:
@@ -9084,7 +9132,8 @@ def shorts_menu() -> InlineKeyboardMarkup:
     """YouTube и видео — по разделам, как посты: не один длинный список кнопок."""
     rows = [[_btn(f"{HOLIDAYS[k][0]}: шортс к празднику", f"sh:hol:{k}")]
             for k in holidays_now(datetime.now(MSK).date())]
-    rows += [[_btn("🎬 Шортс: тема дня", "sh:go:"), _btn("🎞 Выпуск «Новости кино»", "pt:wv")],
+    rows += [[_btn("🔔 Включить автовидео", "sh:auto:on"), _btn("🔕 Выключить автовидео", "sh:auto:off")],
+             [_btn("🎬 Шортс: тема дня", "sh:go:"), _btn("🎞 Выпуск «Новости кино»", "pt:wv")],
              [_btn("✂️ Перемонтировать своё видео", "sh:remix")],
              [_btn("🎙 Озвучка", "pt:nar"), _btn("🎵 Создать музыку", "sh:musicgen")]]
     rows += [[_btn(SHORTS_SECTIONS[k][0] + " ▸", f"sh:sec:{k}")] for k in ("shorts", "long", "own", "facts")]
@@ -9379,8 +9428,8 @@ async def voice_preview_action(message: Message, voice_id: str) -> None:
 
 SHORTS_MENU_TEXT = (
     "▶️ <b>YouTube и видео KinoMir360</b>\n\n"
-    "Выбери раздел. Ролик приходит сюда вместе с SEO для YouTube и TikTok; шортс дня — сам в 8:00 по Москве, "
-    "выпуск «Новости кино» — по средам и воскресеньям. Посты в Telegram — в админке, «📢 Telegram-канал»."
+    "Выбери раздел. Ручная сборка доступна всегда. Автовидео можно включить или выключить кнопками. "
+    "Посты в Telegram — в админке, «📢 Telegram-канал»."
 )
 
 SHORTS_ASKS = {
@@ -9417,7 +9466,7 @@ async def shorts_panel_command(
     ):
         return
     await state.clear()
-    await message.answer(SHORTS_MENU_TEXT, reply_markup=shorts_menu())
+    await message.answer(SHORTS_MENU_TEXT + "\n\n" + await automatic_video_status(), reply_markup=shorts_menu())
 
 
 @router.callback_query(F.data.startswith("sh:"))
@@ -9440,7 +9489,10 @@ async def shorts_panel(
 
     if data == "sh:menu":
         await state.clear()
-        await show(SHORTS_MENU_TEXT, shorts_menu())
+        await show(SHORTS_MENU_TEXT + "\n\n" + await automatic_video_status(), shorts_menu())
+    elif data in {"sh:auto:on", "sh:auto:off"}:
+        await set_automatic_video(data == "sh:auto:on")
+        await show(SHORTS_MENU_TEXT + "\n\n" + await automatic_video_status(), shorts_menu())
     elif data == "sh:remix:done":
         await remix_done(message, state)
     elif data == "sh:remix":

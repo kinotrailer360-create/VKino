@@ -66,7 +66,7 @@ def test_daily_short_reports_phase_when_its_deadline_expires(daily_bot, monkeypa
 
 @pytest.mark.parametrize("approve", [True, False])
 def test_scheduled_short_waits_for_one_decision(daily_bot, monkeypatch, approve):
-    settings = {}
+    settings = {"auto_shorts": "on"}
     scheduled = AsyncMock()
     telegram = SimpleNamespace(send_message=AsyncMock())
     message = SimpleNamespace(answer=AsyncMock())
@@ -134,3 +134,87 @@ def test_approved_theme_does_not_render_another_genre(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="онлайн|online"):
         asyncio.run(daily.make_daily_short(AsyncMock(), tmp_path, "online", strict_theme=True))
     pick.assert_awaited_once()
+
+
+def test_auto_shorts_disabled_by_default_preserves_manual_requests(daily_bot, monkeypatch):
+    from shorts import plan
+
+    monkeypatch.setattr(daily_bot, "PLAN_HOUR", 0)
+    monkeypatch.setattr(daily_bot, "imported_plan", AsyncMock(return_value=None))
+    monkeypatch.setattr(plan, "today", lambda _: ("news", "Short topic"))
+    monkeypatch.setattr(plan, "long_today", lambda _: None)
+    telegram = SimpleNamespace(send_message=AsyncMock())
+    now = datetime.now(daily_bot.MSK).replace(hour=12)
+    day = now.date().isoformat()
+
+    async def run():
+        await daily_bot.offer_daily_short(telegram, now)
+        await daily_bot.plan_reminder(telegram)
+        assert await daily_bot.claim_daily_short(day) is None
+        assert await daily_bot.claim_daily_short(day, required=False) == ""
+
+    asyncio.run(run())
+    telegram.send_message.assert_not_awaited()
+
+
+def test_plan_can_hide_only_automatic_shorts(daily_bot, monkeypatch):
+    from shorts import plan
+
+    day = datetime.now(daily_bot.MSK).date()
+    monkeypatch.setattr(plan, "today", lambda _: ("news", "Short topic"))
+    monkeypatch.setattr(plan, "long_today", lambda _: "Long topic")
+    monkeypatch.setattr(plan, "script", lambda _: None)
+    text, keyboard = daily_bot.plan_text(day, include_short=False)
+    assert "Long topic" in text
+    assert "Short topic" not in text
+    assert keyboard is not None
+    assert daily_bot.plan_text(day, {day.isoformat(): {"title": "Short", "narration": "Text"}},
+                               include_short=False)[1] is None
+
+
+def test_all_automatic_video_plan_reminders_disabled(daily_bot, monkeypatch):
+    from shorts import plan
+
+    settings = {"auto_shorts": "off", "weekly_video": "off"}
+    monkeypatch.setattr(daily_bot, "shorts_setting", AsyncMock(side_effect=settings.get))
+    monkeypatch.setattr(daily_bot, "PLAN_HOUR", 0)
+    monkeypatch.setattr(daily_bot, "imported_plan", AsyncMock(return_value=None))
+    monkeypatch.setattr(plan, "today", lambda _: ("news", "Short topic"))
+    monkeypatch.setattr(plan, "long_today", lambda _: "Long topic")
+    telegram = SimpleNamespace(send_message=AsyncMock())
+    asyncio.run(daily_bot.plan_reminder(telegram))
+    telegram.send_message.assert_not_awaited()
+    day = datetime.now(daily_bot.MSK).date()
+    assert daily_bot.plan_text(day, include_short=False, include_long=False)[1] is None
+
+
+def test_youtube_menu_buttons_toggle_only_automatic_videos(daily_bot, monkeypatch):
+    settings = {"auto_shorts": "off", "weekly_video": "off", "posts_auto": "on", "daily_short_offer": "old"}
+
+    async def read(key):
+        return settings.get(key)
+
+    async def save(key, value):
+        settings[key] = value
+
+    monkeypatch.setattr(daily_bot, "ADMIN_IDS", {1})
+    monkeypatch.setattr(daily_bot, "shorts_setting", read)
+    monkeypatch.setattr(daily_bot, "set_shorts_setting", save)
+    message = SimpleNamespace(edit_text=AsyncMock(), answer=AsyncMock())
+    state = SimpleNamespace()
+    buttons = [button.callback_data for row in daily_bot.shorts_menu().inline_keyboard for button in row]
+    assert "sh:auto:on" in buttons
+    assert "sh:auto:off" in buttons
+
+    async def run():
+        for enabled in (True, False):
+            mode = "on" if enabled else "off"
+            callback = SimpleNamespace(from_user=SimpleNamespace(id=1), message=message,
+                                       data=f"sh:auto:{mode}", answer=AsyncMock())
+            await daily_bot.shorts_panel(callback, state)
+            assert settings["auto_shorts"] == settings["weekly_video"] == mode
+            assert settings["posts_auto"] == "on"
+            assert ("включены ✅" if enabled else "выключены 🔕") in message.edit_text.call_args.args[0]
+        assert settings["daily_short_offer"] is None
+
+    asyncio.run(run())
