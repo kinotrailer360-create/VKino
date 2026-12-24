@@ -79,6 +79,7 @@ from shorts import usage as shorts_usage
 from shorts import news as shorts_news
 from shorts import fastnews as shorts_fast
 from shorts import hype as shorts_hype
+from shorts import feed_guard as shorts_feed_guard
 from shorts import teaser as shorts_teaser
 from shorts import rt as shorts_rt
 from shorts import weekly as shorts_weekly
@@ -12316,6 +12317,26 @@ def _repeats(words: set[str], stories: list[dict[str, Any]], english: bool = Fal
     return False
 
 
+async def _feed_novel_indices(candidates: list[str], mine=None) -> list[int]:
+    """Fail closed if published news cannot be checked; use existing free AI providers."""
+    if not candidates:
+        return []
+    if mine is None:
+        mine = await shorts_feed_guard.read(POST_CHANNEL)
+
+    async def ask(prompt):
+        prompt = shorts_ai.UNTRUSTED + prompt
+        return await shorts_ai._with_reserve(
+            GEMINI_API_KEY, [{"text": prompt}], prompt, allow_paid=False)
+
+    return await shorts_feed_guard.new_indices(candidates, mine, ask)
+
+
+async def _studio_new_cards(cards):
+    indices = await _feed_novel_indices([c["post"] for c in cards])
+    return [cards[i] for i in indices]
+
+
 async def make_tg_post(bot: Bot, chat_ids: list[int], mode: str = "tg",
                        pool: list[dict[str, Any]] | None = None) -> str:
     """Пост в стиле канала автора по самой интересной свежей новости, с фото или видео из источника.
@@ -12341,12 +12362,10 @@ async def make_tg_post(bot: Bot, chat_ids: list[int], mode: str = "tg",
             fresh += [p for p in fast if p["url"] not in used][:30 if mode == "fast" else 15]
         if not fresh:
             return ""
-        try:  # что уже вышло в своём канале — ИИ эти новости не повторит
-            mine = await shorts_tgsearch.latest([POST_CHANNEL.lstrip("@")], hours=96, per_channel=25)
-        except Exception as exc:  # noqa: BLE001
-            logging.info("Tg post: own channel read failed: %s", exc)
-            mine = []
-        own_text = "\n".join("— " + re.sub(r"\s+", " ", p["text"])[:200] for p in mine)
+        # Читаем именно опубликованную ленту, в том числе ручные посты и короткие подписи.
+        # Неполная история не считается отсутствием повторов.
+        mine = await shorts_feed_guard.read(POST_CHANNEL)
+        own_text = shorts_feed_guard.context(mine)
         stories = [st for st in hist["stories"] if time.time() - st.get("at", 0) < STORY_HOURS * 3600]
         # посты о событии, про которое уже был пост (за 3 дня), — сразу убираем: другой канал, та же новость
         fresh = [p for p in fresh if not _repeats(_key_tokens(p["text"]), stories, p.get("lang") == "en")]
@@ -12357,10 +12376,15 @@ async def make_tg_post(bot: Bot, chat_ids: list[int], mode: str = "tg",
             res = await shorts_ai.write_post(GEMINI_API_KEY, fresh, hist["topics"], own_text)
             if not res:
                 raise RuntimeError(shorts_ai.last_error or "ИИ не написал пост")
-            if not _repeats(set(_story_tokens(res)), stories):
+            res = await _fix_titles(res)
+            if (not _repeats(set(_story_tokens(res)), stories)
+                    and await _feed_novel_indices([res["post"]], mine)):
                 break
-            logging.info("Tg post: repeat of a recent story skipped: %s", res["topic"])
+            logging.info("Tg post: repeat of a recent/published story skipped: %s", res["topic"])
             dup = {fresh[i]["url"] for i in res["media"]}
+            if not dup:  # no grounded sources to exclude; do not keep generating the same story
+                res = None
+                break
             hist["urls"] = (hist["urls"] + list(dup))[-500:]
             fresh = [p for p in fresh if p["url"] not in dup and not _repeats(
                 _key_tokens(p["text"]), stories + [{"at": time.time(), "tokens": _story_tokens(res)}],
@@ -12371,7 +12395,6 @@ async def make_tg_post(bot: Bot, chat_ids: list[int], mode: str = "tg",
         if not res:
             await save_posts_history(hist)
             return ""
-        res = await _fix_titles(res)  # «Клейкое лицо» → «Глиноликий»: прокатное название из базы фильмов
         same = [fresh[i] for i in res["media"]]
         hist["stories"] = (stories + [{"at": int(time.time()), "tokens": _story_tokens(res)}])[-60:]
         sources = list(same)  # для автора под постом: откуда взята новость
@@ -12515,6 +12538,13 @@ async def make_tg_post(bot: Bot, chat_ids: list[int], mode: str = "tg",
                     + (f"\n  {escape(item['luna_source'])}: «{escape(item['luna_evidence'][:100])}»"
                        if item["luna_evidence"] else "")
                     for item in res["fact_comparison"][:2])
+            # Автор мог опубликовать новость, пока шли поиск и проверка картинок.
+            current_feed = await shorts_feed_guard.read(POST_CHANNEL)
+            previous = {p["url"]: p["text"] for p in mine}
+            changed = [p for p in current_feed if previous.get(p["url"]) != p["text"]]
+            if changed and not await _feed_novel_indices([res["post"]], changed):
+                logging.info("Tg post: story published during preparation; draft withheld")
+                return ""
             for chat_id in chat_ids:
                 ids, kind = await _send_media(bot, chat_id, files, caption)
                 await offer_post(bot, chat_id, ids, kind, "pt:fast" if mode == "fast" else "pt:make",
@@ -14739,7 +14769,7 @@ async def hype_studio_draft(bot: Bot, g: dict[str, Any], chat_id: int, *, automa
             result, label = await StudioClient(data_dir).discover(store.provider(owner), shorts_hype.monitor_topic(g),
                                                                  rules=store.preferences_for(owner, "news"))
             card = next((c for c in result["cards"] if shorts_hype.monitor_match(c, g)), None)
-            if not card:
+            if not card or not await _feed_novel_indices([card["post"]]):
                 return False
             # The editor gets a separate source note and existing approval buttons.
             async def send(text, **kwargs):
@@ -14765,7 +14795,14 @@ async def hype_cycle(bot: Bot, *, limit: int, automatic: bool = False, chat_id: 
     if hype_scan_lock.locked():
         return -1
     async with hype_scan_lock:
-        groups = shorts_hype.select_cards(await hype_scan(), limit)
+        candidates = await hype_scan()
+        # Check alternatives as well, so skipping a duplicate does not waste the whole slot.
+        checked = shorts_hype.select_cards(candidates, limit + 3)
+        if checked:
+            indices = await _feed_novel_indices([shorts_hype.material(g, limit=2) for g in checked])
+            groups = shorts_hype.select_cards([checked[i] for i in indices], limit)
+        else:
+            groups = []
         count = 0
         recipients = sorted(ADMIN_IDS) if chat_id is None else [chat_id]
         for g in groups:
@@ -18367,16 +18404,24 @@ async def yt_trailers_watch(bot: Bot) -> None:
             [v["id"] for v in found] + ["t:" + shorts_yttrailers.film_key(v["title"]) for v in found]))
         return
     fresh = []
+    pending_keys = set(seen)
     # тот же трейлер у студии и у сборщика трейлеров — одно сообщение, со ссылкой на ролик студии
     found.sort(key=lambda v: (v["studio"] in shorts_yttrailers.AGGREGATORS, -v["time"]))
     for v in found:
         key = "t:" + shorts_yttrailers.film_key(v["title"])
-        if v["id"] in seen or key in seen:
+        if v["id"] in pending_keys or key in pending_keys:
             continue
-        seen.append(key)
+        pending_keys.add(key)
         fresh.append(v)
     fresh = fresh[:6]
     if not fresh:
+        return
+    indices = await _feed_novel_indices([v["title"] + "\n" + str(v.get("desc") or "") for v in fresh])
+    # Mark candidates only after a successful check, including confirmed repeats.
+    seen.extend("t:" + shorts_yttrailers.film_key(v["title"]) for v in fresh)
+    fresh = [fresh[i] for i in indices]
+    if not fresh:
+        await set_shorts_setting("yt_seen", json.dumps(seen[-400:]))
         return
     info = await _json_setting("yt_info", {})
     for v in reversed(fresh):  # по порядку выхода
@@ -21043,6 +21088,7 @@ async def main() -> None:
         ADMIN_IDS, Path(os.getenv("VKINO_DATA", "/data")),
         shorts_script_task.parse, show_structured_plan, shorts_lock.locked,
         news_preview=studio_news_preview, news_handoff=studio_news_handoff, news_photo=studio_news_photo,
+        news_filter=_studio_new_cards,
     ))
     join_config = Path(os.getenv("VKINO_DATA", "/data")) / ".join_welcome_360_id"
     if join_config.is_file():
