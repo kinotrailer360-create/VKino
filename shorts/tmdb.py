@@ -472,6 +472,15 @@ async def rating_for(key: str, item: dict[str, Any]) -> tuple[float, int] | None
     return round(float(d.get("vote_average") or 0), 1), int(d.get("vote_count") or 0)
 
 
+async def movie_imdb_id(key: str, tmdb_id: int) -> str | None:
+    """Exact IMDb identity of a TMDB movie for typed still lookup."""
+    if not key:
+        return None
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+        data = await _get(session, key, f"/movie/{tmdb_id}/external_ids")
+    return data.get("imdb_id")
+
+
 async def popular_pool(key: str, page: int = 1) -> list[dict[str, Any]]:
     """Известные фильмы (много голосов, рейтинг 7+) — запас для викторины, если Кинопоиск не ответил.
     Строки как у _movie_row + "genres" (id жанров TMDB)."""

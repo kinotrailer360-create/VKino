@@ -13273,7 +13273,8 @@ async def _quiz_source_frames(movie_id: int, work: Path) -> list[Image.Image]:
 async def _quiz_from_kp(used: set[str], work: Path, domestic: bool = False) -> tuple[str, str, Image.Image, list[str]] | None:
     """Киновикторина: только проверенные кадры, без рекламных обложек."""
     try:
-        films = await _popular_films()
+        films = await shorts_quiz_frame.catalog_pool(kp._get, used, domestic)
+        random.shuffle(films)
     except Exception:  # noqa: BLE001
         logging.exception("Quiz: kinopoisk list failed")
         return None
@@ -13309,7 +13310,15 @@ async def _quiz_from_kp(used: set[str], work: Path, domestic: bool = False) -> t
 async def _quiz_from_tmdb(used: set[str], work: Path) -> tuple[str, str, Image.Image, list[str]] | None:
     """Запас: зарубежные фильмы TMDB; проверяем кадры, не только метаданные."""
     try:
-        pool = await shorts_daily.tmdb.popular_pool(TMDB_API_KEY, random.randint(1, 15))
+        # Fetch two distinct pages, avoiding an exhausted single page.
+        pages = random.sample(range(1, 16), 2)
+        pool = []
+        for page in pages:
+            try:
+                pool.extend(await shorts_daily.tmdb.popular_pool(TMDB_API_KEY, page))
+            except Exception:
+                logging.info("Quiz: TMDB page %s unavailable", page)
+        pool = list({r["id"]: r for r in pool}.values())
     except Exception:  # noqa: BLE001
         logging.exception("Quiz: tmdb pool failed")
         return None
@@ -13319,11 +13328,8 @@ async def _quiz_from_tmdb(used: set[str], work: Path) -> tuple[str, str, Image.I
         try:
             # TMDB's catalogue is a useful reserve, but its backdrops are not
             # reliable stills. Resolve a film with an exact external ID first.
-            linked = await kp._get("/movie", limit=3, **{"externalId.tmdb": str(row["id"])})
-            match = next((f for f in linked.get("docs") or []
-                          if str((f.get("externalId") or {}).get("tmdb")) == str(row["id"])
-                          and f.get("id") and str(f["id"]) not in used
-                          and shorts_quiz_frame.is_domestic(f) is False), None)
+            match = await shorts_quiz_frame.resolve_tmdb(
+                kp, row, used, lambda movie_id: shorts_daily.tmdb.movie_imdb_id(TMDB_API_KEY, movie_id))
             if not match:
                 continue
             frames = await _quiz_source_frames(int(match["id"]), work)
