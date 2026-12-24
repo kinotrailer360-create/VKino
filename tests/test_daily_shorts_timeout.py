@@ -170,3 +170,19 @@ def test_plan_can_hide_only_automatic_shorts(daily_bot, monkeypatch):
     assert keyboard is not None
     assert daily_bot.plan_text(day, {day.isoformat(): {"title": "Short", "narration": "Text"}},
                                include_short=False)[1] is None
+
+
+def test_all_automatic_video_plan_reminders_disabled(daily_bot, monkeypatch):
+    from shorts import plan
+
+    settings = {"auto_shorts": "off", "weekly_video": "off"}
+    monkeypatch.setattr(daily_bot, "shorts_setting", AsyncMock(side_effect=settings.get))
+    monkeypatch.setattr(daily_bot, "PLAN_HOUR", 0)
+    monkeypatch.setattr(daily_bot, "imported_plan", AsyncMock(return_value=None))
+    monkeypatch.setattr(plan, "today", lambda _: ("news", "Short topic"))
+    monkeypatch.setattr(plan, "long_today", lambda _: "Long topic")
+    telegram = SimpleNamespace(send_message=AsyncMock())
+    asyncio.run(daily_bot.plan_reminder(telegram))
+    telegram.send_message.assert_not_awaited()
+    day = datetime.now(daily_bot.MSK).date()
+    assert daily_bot.plan_text(day, include_short=False, include_long=False)[1] is None
