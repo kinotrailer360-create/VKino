@@ -1,10 +1,9 @@
-import asyncio
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import GetChatMember
-from shorts.join_welcome import build_join_welcome_router
+from shorts.join_welcome import JOIN_PROMPT, build_join_welcome_router
 
 class JoinSubscriptionTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -42,6 +41,14 @@ class JoinSubscriptionTest(unittest.IsolatedAsyncioTestCase):
         await handler(cb,self.bot)
         self.bot.approve_chat_join_request.assert_awaited_once_with(chat_id=-100123456,user_id=444,request_timeout=12)
         cb.message.edit_text.assert_awaited_once()
+    async def test_callback_filter_does_not_intercept_normal_subscription(self):
+        handler=self.router.callback_query.handlers[0]
+        cb=NS(data="sub:check",message=NS(chat=NS(type="private"),text=JOIN_PROMPT))
+        matched,_=await handler.check(cb)
+        self.assertTrue(matched)
+        cb.message.text="Обычная подписка на канал"
+        matched,_=await handler.check(cb)
+        self.assertFalse(matched)
     async def test_other_channel_ignored(self):
         self.request.chat.id=-100999
         await self.join(self.request,self.bot)
