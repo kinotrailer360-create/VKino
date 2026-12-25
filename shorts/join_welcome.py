@@ -40,6 +40,10 @@ def _join_markup() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="✅ Я подписался", callback_data="sub:check")],
     ])
 
+ENTRY_PENDING = "🎬 Подписка подтверждена. Принимаем заявку…"
+ENTRY_ACCEPTED = "<b>✅ ЗАЯВКА ПРИНЯТА!</b>\n\n🍿 Добро пожаловать в канал <b>«360»</b>."
+ENTRY_FAILED = "Не удалось принять заявку. Попробуй ещё раз."
+
 def build_join_welcome_router(channel_id: int) -> Router:
     if channel_id >= 0:
         raise ValueError("Expected a negative Telegram channel ID")
@@ -53,6 +57,37 @@ def build_join_welcome_router(channel_id: int) -> Router:
 
     preview = LinkPreviewOptions(is_disabled=True)
     welcome_router = Router(name="join_welcome_360")
+    entry_text = ENTRY_ACCEPTED + ("\n\nНажми кнопку ниже, чтобы открыть канал." if channel_link else "")
+    entry_markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎬 ПЕРЕЙТИ В КАНАЛ «360»", url=channel_link)],
+    ]) if channel_link else None
+
+    async def prepare_entry(bot: Bot, chat_id: int):
+        # Окно для сообщений по заявке закрывается сразу после её обработки.
+        try:
+            return await bot.send_message(
+                chat_id=chat_id, text=ENTRY_PENDING, parse_mode=None,
+                link_preview_options=preview, request_timeout=8,
+            )
+        except TelegramAPIError as exc:
+            logger.info("360 entry card unavailable: %s", type(exc).__name__)
+            return None
+
+    async def finish_entry(bot: Bot, chat_id: int, confirmation, approved: bool) -> bool:
+        if confirmation is None:
+            return False
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id, message_id=confirmation.message_id,
+                text=entry_text if approved else ENTRY_FAILED,
+                parse_mode="HTML" if approved else None,
+                reply_markup=entry_markup if approved else None,
+                link_preview_options=preview, request_timeout=8,
+            )
+            return True
+        except TelegramAPIError as exc:
+            logger.info("360 entry card edit unavailable: %s", type(exc).__name__)
+            return False
 
     @welcome_router.chat_join_request()
     async def accept_360(request: ChatJoinRequest, bot: Bot) -> None:
@@ -68,51 +103,25 @@ def build_join_welcome_router(channel_id: int) -> Router:
                 )
             except TelegramAPIError as exc:
                 logger.warning("360 subscription prompt unavailable: %s", type(exc).__name__)
-            # Оставляем заявку на рассмотрении; не передаём закрытую ссылку.
             return
+
         try:
-            # The pre-approval DM window ends once the request is processed.
             await bot.send_message(
-                chat_id=request.user_chat_id,
-                text=WELCOME,
-                parse_mode=None,
-                link_preview_options=preview,
-                request_timeout=8,
+                chat_id=request.user_chat_id, text=WELCOME, parse_mode=None,
+                link_preview_options=preview, request_timeout=8,
             )
         except TelegramAPIError as exc:
             logger.info("360 welcome unavailable: %s", type(exc).__name__)
-        confirmation = None
-        if channel_link:
-            try:
-                # A requester can be contacted only until their request is processed.
-                confirmation = await bot.send_message(
-                    chat_id=request.user_chat_id,
-                    text=f'🎬 Канал «360»\n{channel_link}',
-                    parse_mode=None,
-                    link_preview_options=preview,
-                    request_timeout=8,
-                )
-            except TelegramAPIError as exc:
-                logger.info("360 channel link message unavailable: %s", type(exc).__name__)
+        confirmation = await prepare_entry(bot, request.user_chat_id)
+        try:
+            approved = await bot.approve_chat_join_request(
+                chat_id=channel_id, user_id=request.from_user.id, request_timeout=12
+            )
+        except TelegramAPIError as exc:
+            logger.info("360 approval unavailable: %s", type(exc).__name__)
+            approved = False
+        await finish_entry(bot, request.user_chat_id, confirmation, approved)
 
-        approved = await bot.approve_chat_join_request(
-            chat_id=channel_id, user_id=request.from_user.id, request_timeout=12
-        )
-        if approved and confirmation is not None:
-            try:
-                await bot.edit_message_text(
-                    chat_id=request.user_chat_id,
-                    message_id=confirmation.message_id,
-                    text=f'✅ Заявка принята! Переходи в канал «360»:\n{channel_link}',
-                    parse_mode=None,
-                    link_preview_options=preview,
-                    request_timeout=8,
-                )
-            except TelegramAPIError as exc:
-                logger.info("360 approval message edit unavailable: %s", type(exc).__name__)
-
-    # Используем уже разрешённую общей middleware команду sub:check.
-    # Фильтр отличает только нашу карточку заявки от обычного запроса подписки.
     @welcome_router.callback_query(
         F.data == "sub:check", F.message.chat.type == "private",
         F.message.text.startswith(JOIN_PROMPT),
@@ -121,26 +130,34 @@ def build_join_welcome_router(channel_id: int) -> Router:
         if not await _subscribed(bot, callback.from_user.id):
             await callback.answer("Подписка пока не подтверждена. Подпишись и повтори проверку.", show_alert=True)
             return
+        chat_id = callback.message.chat.id
+        # Создаём отдельную последнюю карточку, пока заявка ещё не принята.
+        confirmation = await prepare_entry(bot, chat_id)
         try:
             approved = await bot.approve_chat_join_request(
                 chat_id=channel_id, user_id=callback.from_user.id, request_timeout=12
             )
         except TelegramAPIError as exc:
             logger.info("360 approval unavailable: %s", type(exc).__name__)
-            await callback.answer("Не удалось принять заявку. Проверь, что она ещё действует, и повтори.", show_alert=True)
-            return
+            approved = False
+        card_ok = await finish_entry(bot, chat_id, confirmation, approved)
         if not approved:
-            await callback.answer("Не удалось принять заявку. Повтори попытку.", show_alert=True)
+            await callback.answer("Не удалось принять заявку. Проверь, что она ещё действует, и повтори.", show_alert=True)
             return
         await callback.answer("✅ Заявка принята!")
         try:
-            message = "✅ Заявка принята! Добро пожаловать в «360»."
-            if channel_link:
-                message += "\n" + channel_link
-            await callback.message.edit_text(
-                message + "\n\n" + WELCOME, parse_mode=None,
-                reply_markup=None, link_preview_options=preview, request_timeout=8,
-            )
+            if card_ok:
+                # Здесь остаётся только список площадок, вход в канал — отдельной карточкой ниже.
+                await callback.message.edit_text(
+                    WELCOME, parse_mode=None, reply_markup=None,
+                    link_preview_options=preview, request_timeout=8,
+                )
+            else:
+                # Если отдельное сообщение создать нельзя, не теряем кнопку входа.
+                await callback.message.edit_text(
+                    entry_text, parse_mode="HTML", reply_markup=entry_markup,
+                    link_preview_options=preview, request_timeout=8,
+                )
         except TelegramAPIError as exc:
             logger.info("360 confirmation edit unavailable: %s", type(exc).__name__)
 
