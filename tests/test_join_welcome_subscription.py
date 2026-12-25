@@ -1,13 +1,14 @@
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import GetChatMember
-from shorts.join_welcome import JOIN_PROMPT, build_join_welcome_router
+from shorts.join_welcome import JOIN_PROMPT, WELCOME, build_join_welcome_router
 
 class JoinSubscriptionTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.router = build_join_welcome_router(-100123456)
+        with patch('shorts.join_welcome.Path.read_text', return_value='https://t.me/+testLink'):
+            self.router = build_join_welcome_router(-100123456)
         self.join = self.router.chat_join_request.handlers[0].callback
         self.bot = AsyncMock()
         self.bot.send_message.return_value = NS(message_id=7)
@@ -32,7 +33,7 @@ class JoinSubscriptionTest(unittest.IsolatedAsyncioTestCase):
         await self.join(self.request,self.bot)
         self.bot.approve_chat_join_request.assert_not_awaited()
     async def test_check_button_approves_only_after_subscription(self):
-        cb=NS(from_user=NS(id=444),message=NS(edit_text=AsyncMock()),answer=AsyncMock())
+        cb=NS(from_user=NS(id=444),message=NS(chat=NS(id=444), edit_text=AsyncMock()),answer=AsyncMock())
         handler=self.router.callback_query.handlers[0].callback
         self.member("left")
         await handler(cb,self.bot)
@@ -62,5 +63,33 @@ class JoinSubscriptionTest(unittest.IsolatedAsyncioTestCase):
         self.member("restricted",False)
         await self.join(self.request,self.bot)
         self.bot.approve_chat_join_request.assert_not_awaited()
+    async def test_direct_entry_separate_button(self):
+        self.member("member")
+        await self.join(self.request, self.bot)
+        self.assertEqual(self.bot.send_message.await_args_list[0].kwargs["text"], WELCOME)
+        self.assertNotIn("https://t.me/+testLink", self.bot.send_message.await_args_list[1].kwargs["text"])
+        card = self.bot.edit_message_text.await_args.kwargs
+        self.assertIn("ЗАЯВКА ПРИНЯТА", card["text"])
+        self.assertNotIn(WELCOME, card["text"])
+        self.assertEqual(card["reply_markup"].inline_keyboard[0][0].url, "https://t.me/+testLink")
+
+    async def test_callback_entry_separate_button(self):
+        cb = NS(from_user=NS(id=444), message=NS(chat=NS(id=444), edit_text=AsyncMock()), answer=AsyncMock())
+        self.member("member")
+        await self.router.callback_query.handlers[0].callback(cb, self.bot)
+        self.assertEqual(cb.message.edit_text.await_args.args[0], WELCOME)
+        card = self.bot.edit_message_text.await_args.kwargs
+        self.assertIn("ЗАЯВКА ПРИНЯТА", card["text"])
+        self.assertNotIn(WELCOME, card["text"])
+        self.assertEqual(card["reply_markup"].inline_keyboard[0][0].url, "https://t.me/+testLink")
+        order = [x[0] for x in self.bot.mock_calls]
+        self.assertLess(order.index("send_message"), order.index("approve_chat_join_request"))
+
+    async def test_unsubscribed_no_entry_link(self):
+        self.member("left")
+        await self.join(self.request, self.bot)
+        self.assertNotIn("https://t.me/+testLink", str(self.bot.send_message.await_args))
+        self.bot.edit_message_text.assert_not_awaited()
+
 if __name__=="__main__":
     unittest.main()
